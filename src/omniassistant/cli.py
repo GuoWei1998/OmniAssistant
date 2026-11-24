@@ -1,0 +1,159 @@
+"""CLI wiring and human approval; no agent decisions live here."""
+
+import argparse
+import asyncio
+import json
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+from omniassistant import __version__
+from omniassistant.config import Settings
+from omniassistant.models import ApprovalRequest, RunConfig, RunResult, Session
+from omniassistant.providers.deepseek import DeepSeekProvider
+from omniassistant.runtime import AgentRuntime
+from omniassistant.tools import coding_tools
+
+EXIT_CODES = {"completed": 0, "failed": 1, "limited": 2, "cancelled": 130}
+
+
+async def read_line(prompt: str) -> str:
+    """POSIX stdin readiness keeps prompts cancellable without blocked worker threads."""
+    print(prompt, end="", flush=True, file=sys.stderr)
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    descriptor = sys.stdin.fileno()
+
+    def readable():
+        if not ready.done():
+            ready.set_result(None)
+
+    loop.add_reader(descriptor, readable)
+    try:
+        await ready
+        line = sys.stdin.readline()
+        if not line:
+            raise EOFError
+        return line.rstrip("\n")
+    finally:
+        loop.remove_reader(descriptor)
+
+
+class TerminalApproval:
+    async def approve(self, request: ApprovalRequest) -> bool:
+        if not sys.stdin.isatty():
+            return False
+        print(f"\nApproval required: {request.tool_name}\n{request.preview}", file=sys.stderr)
+        try:
+            answer = await read_line("Allow this operation once? [y/N] ")
+        except EOFError:
+            return False
+        return answer.strip().lower() in {"y", "yes"}
+
+
+def show_progress(event: dict):
+    kind, data = event["type"], event["data"]
+    if kind == "step.started":
+        print(f"[step {event['step_id']}] Requesting model…", file=sys.stderr)
+    elif kind == "tool.called":
+        print(f"[tool] {data['name']}", file=sys.stderr)
+    elif kind == "tool.finished":
+        detail = data["content"]
+        summary = detail.get("message", "")
+        if "exit_code" in detail:
+            summary = f"exit_code={detail['exit_code']}"
+        print(f"[tool] {data['status']} {summary}", file=sys.stderr)
+
+
+def show_result(result: RunResult, as_json: bool):
+    if as_json:
+        from dataclasses import asdict
+
+        print(json.dumps(asdict(result), ensure_ascii=False))
+    else:
+        if result.final_text:
+            print(result.final_text)
+        if result.error:
+            print(result.error, file=sys.stderr)
+        print(f"\n[{result.status}: {result.stop_reason}] steps={result.steps}", file=sys.stderr)
+        print(f"Log: {result.log_path}", file=sys.stderr)
+
+
+async def run_cli(arguments: argparse.Namespace) -> int:
+    settings = Settings.load(arguments.env_file)
+    if arguments.model:
+        settings = replace(settings, model=arguments.model)
+    config = RunConfig(
+        model=settings.model,
+        max_steps=arguments.max_steps,
+        model_timeout_s=arguments.model_timeout,
+        tool_timeout_s=arguments.tool_timeout,
+        max_output_tokens=arguments.max_output_tokens,
+    )
+    session = Session(arguments.workspace)
+    if not arguments.task and not sys.stdin.isatty():
+        raise ValueError("Pass a task argument when stdin is not interactive.")
+    provider = DeepSeekProvider(
+        settings.api_key,
+        settings.base_url,
+        context_window=settings.context_window,
+        thinking=settings.thinking,
+    )
+    runtime = AgentRuntime(provider, coding_tools(), TerminalApproval(), observer=show_progress)
+    try:
+        # 单次任务模式
+        if arguments.task:
+            result = await runtime.run(session, arguments.task, config)
+            show_result(result, arguments.json)
+            return EXIT_CODES[result.status]
+        print("OmniAssistant — /exit to quit, /new to reset the session.", file=sys.stderr)
+        # 交互会话模式
+        exit_code = 0
+        while True:
+            try:
+                task = (await read_line("\nYou> ")).strip()
+            except EOFError:
+                return exit_code
+            if task == "/exit":
+                return exit_code
+            if task == "/new":
+                session = Session(arguments.workspace)
+                continue
+            if not task:
+                continue
+            if not session.usable:
+                print("Use /new: this session has an unknown outcome.", file=sys.stderr)
+                continue
+            result = await runtime.run(session, task, config)
+            show_result(result, arguments.json)
+            exit_code = EXIT_CODES[result.status]
+            if result.status == "cancelled":
+                return exit_code
+    finally:
+        await provider.aclose()
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description="A coding agent for trusted local repositories.")
+    result.add_argument("task", nargs="?", help="Task text; omit for an in-memory chat session")
+    result.add_argument("--workspace", type=Path, default=Path.cwd())
+    result.add_argument("--env-file", default=".env", help="Explicit local dotenv file")
+    result.add_argument("--model", help="DeepSeek model ID")
+    result.add_argument("--max-steps", type=int, default=20)
+    result.add_argument("--model-timeout", type=float, default=60)
+    result.add_argument("--tool-timeout", type=float, default=30)
+    result.add_argument("--max-output-tokens", type=int, default=8192)
+    result.add_argument("--json", action="store_true", help="Print RunResult as JSON on stdout")
+    result.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = parser().parse_args(argv)
+    try:
+        return asyncio.run(run_cli(arguments))
+    except KeyboardInterrupt:
+        return 130
+    except (ValueError, OSError) as error:
+        print(f"Configuration error: {error}", file=sys.stderr)
+        return 1

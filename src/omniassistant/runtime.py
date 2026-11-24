@@ -1,0 +1,265 @@
+"""The agent loop owns history and termination; tools own side effects."""
+
+import asyncio
+import time
+from collections.abc import Callable
+from dataclasses import asdict, replace
+from pathlib import Path
+from uuid import uuid4
+
+from omniassistant.context import ContextManager
+from omniassistant.errors import ContextLimitError, EventLogError, ModelError
+from omniassistant.events import EventSink, JsonlEventSink, RunEvents
+from omniassistant.models import (
+    ApprovalHandler,
+    Message,
+    ModelProvider,
+    ModelRequest,
+    ModelResponse,
+    RunConfig,
+    RunResult,
+    Session,
+    ToolContext,
+    Usage,
+)
+from omniassistant.tools.base import ToolRegistry
+from omniassistant.tools.executor import ToolExecutor
+
+
+def validate_response(response: ModelResponse):
+    if response.finish_reason == "length":
+        return
+    message = response.message
+    if message.role != "assistant" or (not message.content.strip() and not message.tool_calls):
+        raise ModelError("protocol", "Model returned an empty or invalid assistant message.")
+    ids = set()
+    for call in message.tool_calls:
+        if (
+            not isinstance(call.call_id, str)
+            or not call.call_id
+            or len(call.call_id) > 512
+            or call.call_id in ids
+            or not isinstance(call.name, str)
+            or not call.name
+            or not isinstance(call.arguments_json, str)
+        ):
+            raise ModelError("protocol", "Model returned invalid or duplicate tool call IDs.")
+        ids.add(call.call_id)
+    expected = "tool_calls" if message.tool_calls else "stop"
+    if response.finish_reason != expected:
+        raise ModelError("protocol", "Model finish reason does not match its response.")
+
+
+class AgentRuntime:
+    def __init__(
+        self,
+        provider: ModelProvider,
+        registry: ToolRegistry,
+        approval: ApprovalHandler,
+        *,
+        observer: Callable[[dict], None] | None = None,
+        sink_factory: Callable[[Path], EventSink] = JsonlEventSink,
+    ):
+        self.provider = provider
+        self.registry = registry
+        self.registry.freeze()
+        self.approval = approval
+        self.observer = observer
+        self.sink_factory = sink_factory
+        self._running = False
+
+    async def run(self, session: Session, task: str, config: RunConfig) -> RunResult:
+        if self._running:
+            raise ValueError("This runtime already has an active run.")
+        if not session.usable:
+            raise ValueError("Session has an unknown tool outcome; start a new session.")
+        if not task.strip():
+            raise ValueError("Task must not be empty.")
+        if session.model is not None and session.model != config.model:
+            raise ValueError("Start a new session to change the model.")
+        capabilities = self.provider.capabilities(config.model)
+        if not capabilities.native_tool_calling:
+            raise ValueError(f"Unsupported tool-calling model: {config.model}")
+        run_id = uuid4().hex
+        path = session.workspace / ".omniassistant" / "runs" / run_id / "events.jsonl"
+        history = [*session.history, Message("user", task)]
+        session.model = config.model
+        steps, usage = 0, Usage()
+        has_usage = False
+        final_text, error_message = "", None
+        status, reason = "failed", "internal_error"
+        sink = None
+        events = None
+        pending_batch = False
+        self._running = True
+        try:
+            sink = self.sink_factory(path)
+            events = RunEvents(sink, session.session_id, run_id, self.observer)
+            events.emit(
+                "run.started",
+                {
+                    "task": task,
+                    "workspace": str(session.workspace),
+                    "user_id": session.user_id,
+                    "config": asdict(config),
+                },
+            )
+            executor = ToolExecutor(self.registry, self.approval, events)
+            context = ContextManager(session.workspace, capabilities.context_window)
+            for step in range(1, config.max_steps + 1):
+                steps = step
+                events.emit("step.started", {}, step)
+                started = time.monotonic()
+                step_status = "failed"
+                step_reason = "internal_error"
+                try:
+                    request = context.build(history, self.registry.schemas(), config)
+                    response = await self._complete(request, config, events, step)
+                    usage = usage.plus(response.usage) if has_usage else response.usage
+                    has_usage = True
+                    if response.finish_reason == "length":
+                        status, reason, step_status = "limited", "output_tokens", "limited"
+                        step_reason = "output_tokens"
+                        break
+                    history.append(response.message)
+                    if response.message.content:
+                        final_text = response.message.content
+                    if not response.message.tool_calls:
+                        status, reason, step_status = "completed", "stop", "completed"
+                        step_reason = "stop"
+                        break
+                    pending_batch = True
+                    tool_context = ToolContext(
+                        session.workspace,
+                        session.session_id,
+                        run_id,
+                        step,
+                        config.tool_timeout_s,
+                        config.max_file_bytes,
+                        config.max_result_bytes,
+                    )
+                    results = await executor.execute_batch(
+                        response.message.tool_calls, tool_context
+                    )
+                    history.extend(result.message() for result in results)
+                    pending_batch = False
+                    if any(result.status == "cancelled" for result in results):
+                        raise asyncio.CancelledError
+                    step_status = "completed"
+                    step_reason = "tools_settled"
+                except ContextLimitError:
+                    step_status, step_reason = "limited", "context_budget"
+                    raise
+                except ModelError as error:
+                    step_status = "limited" if error.code == "context_budget" else "failed"
+                    step_reason = error.code
+                    raise
+                except asyncio.CancelledError:
+                    step_status, step_reason = "cancelled", "user_cancelled"
+                    raise
+                except EventLogError:
+                    step_reason = "log_error"
+                    raise
+                finally:
+                    events.emit(
+                        "step.finished",
+                        {
+                            "status": step_status,
+                            "reason": step_reason,
+                            "duration_ms": (time.monotonic() - started) * 1000,
+                        },
+                        step,
+                    )
+            else:
+                status, reason = "limited", "max_steps"
+        except asyncio.CancelledError:
+            status, reason = "cancelled", "user_cancelled"
+        except ContextLimitError as error:
+            status, reason, error_message = "limited", "context_budget", str(error)
+        except ModelError as error:
+            status = "limited" if error.code == "context_budget" else "failed"
+            reason, error_message = error.code, str(error)
+        except Exception as error:
+            status = "failed"
+            reason = "log_error" if isinstance(error, EventLogError) else "internal_error"
+            error_message = str(error) if isinstance(error, EventLogError) else type(error).__name__
+            # Infrastructure failures may have prevented recording an executed outcome.
+            session.usable = False
+        finally:
+            if pending_batch:
+                session.usable = False
+            if session.usable:
+                session.history = history
+            result = RunResult(
+                run_id, status, reason, steps, usage, str(path), final_text, error_message
+            )
+            if events is not None:
+                try:
+                    events.emit("run.finished", asdict(result))
+                except Exception:
+                    session.usable = False
+                    result = RunResult(
+                        run_id,
+                        "failed",
+                        "log_error",
+                        steps,
+                        usage,
+                        str(path),
+                        final_text,
+                        "Could not record run completion.",
+                    )
+            if sink is not None and hasattr(sink, "close"):
+                try:
+                    sink.close()
+                except OSError:
+                    session.usable = False
+                    result = replace(
+                        result,
+                        status="failed",
+                        stop_reason="log_error",
+                        error="Could not close run log.",
+                    )
+            self._running = False
+        return result
+
+    async def _complete(
+        self, request: ModelRequest, config: RunConfig, events: RunEvents, step: int
+    ) -> ModelResponse:
+        for attempt in range(config.max_retries + 1):
+            events.emit(
+                "model.requested", {"attempt": attempt + 1, "request": asdict(request)}, step
+            )
+            started = time.monotonic()
+            try:
+                async with asyncio.timeout(config.model_timeout_s):
+                    response = await self.provider.complete(request)
+                validate_response(response)
+            except TimeoutError:
+                failure = ModelError("model_timeout", "Model request timed out.", retryable=True)
+            except ModelError as error:
+                failure = error
+            else:
+                events.emit(
+                    "model.responded",
+                    {
+                        "attempt": attempt + 1,
+                        "response": asdict(response),
+                        "duration_ms": (time.monotonic() - started) * 1000,
+                    },
+                    step,
+                )
+                return response
+            events.emit(
+                "model.failed",
+                {
+                    "attempt": attempt + 1,
+                    "code": failure.code,
+                    "message": str(failure),
+                    "duration_ms": (time.monotonic() - started) * 1000,
+                },
+                step,
+            )
+            if not failure.retryable or attempt == config.max_retries:
+                raise failure
+            await asyncio.sleep(max(2**attempt, failure.retry_after_s))
+        raise AssertionError("Unreachable retry state")
