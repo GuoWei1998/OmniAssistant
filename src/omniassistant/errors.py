@@ -23,3 +23,7 @@ class ContextLimitError(Exception):
 
 class EventLogError(Exception):
     """Execution must stop because its audit trail cannot be written."""
+
+
+class ExecutionError(ToolError):
+    """The execution workspace cannot safely continue this Run."""

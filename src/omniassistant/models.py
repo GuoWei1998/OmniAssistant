@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Literal, Protocol
 from uuid import uuid4
 
+from omniassistant.execution import ExecutionWorkspace
+
 RunStatus = Literal["completed", "failed", "cancelled", "limited"]
 ToolStatus = Literal["ok", "error", "denied", "timeout", "cancelled"]
 
@@ -155,6 +157,11 @@ class ToolContext:
     timeout_s: float
     max_file_bytes: int = 1024 * 1024
     max_result_bytes: int = 20 * 1024
+    execution: ExecutionWorkspace | None = None
+
+    @property
+    def environment(self) -> str:
+        return self.execution.label if self.execution else "local"
 
 
 @dataclass(frozen=True)
@@ -180,3 +187,4 @@ class RunResult:
     log_path: str
     final_text: str = ""
     error: str | None = None
+    export_path: str | None = None

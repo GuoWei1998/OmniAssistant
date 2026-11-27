@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from omniassistant import __version__
+from omniassistant.adapters.agent_env import AgentEnvWorkspace, http_base, transfer_paths
 from omniassistant.config import Settings
 from omniassistant.models import ApprovalRequest, RunConfig, RunResult, Session
 from omniassistant.providers.deepseek import DeepSeekProvider
@@ -77,6 +78,8 @@ def show_result(result: RunResult, as_json: bool):
             print(result.error, file=sys.stderr)
         print(f"\n[{result.status}: {result.stop_reason}] steps={result.steps}", file=sys.stderr)
         print(f"Log: {result.log_path}", file=sys.stderr)
+        if result.export_path:
+            print(f"Export: {result.export_path}", file=sys.stderr)
 
 
 async def run_cli(arguments: argparse.Namespace) -> int:
@@ -93,13 +96,44 @@ async def run_cli(arguments: argparse.Namespace) -> int:
     session = Session(arguments.workspace)
     if not arguments.task and not sys.stdin.isatty():
         raise ValueError("Pass a task argument when stdin is not interactive.")
+    manager_url = arguments.agent_env_url or settings.agent_env_url
+    mode = arguments.execution or ("sandbox" if manager_url else "local")
+    execution_factory = None
+    if mode == "sandbox":
+        if not manager_url:
+            raise ValueError(
+                "Sandbox mode requires --agent-env-url or OMNIASSISTANT_AGENT_ENV_URL."
+            )
+        manager_url = http_base(manager_url)
+        uploads, exports = transfer_paths(arguments.upload), transfer_paths(arguments.export)
+        if config.tool_timeout_s > 300:
+            raise ValueError("Sandbox tool timeout cannot exceed 300 seconds.")
+
+        def execution_factory(session, events):
+            return AgentEnvWorkspace(
+                manager_url,
+                session.workspace,
+                events,
+                uploads,
+                exports,
+                manager_token=settings.agent_env_token,
+            )
+    elif arguments.upload or arguments.export:
+        raise ValueError("--upload and --export require sandbox mode.")
+
     provider = DeepSeekProvider(
         settings.api_key,
         settings.base_url,
         context_window=settings.context_window,
         thinking=settings.thinking,
     )
-    runtime = AgentRuntime(provider, coding_tools(), TerminalApproval(), observer=show_progress)
+    runtime = AgentRuntime(
+        provider,
+        coding_tools(),
+        TerminalApproval(),
+        observer=show_progress,
+        execution_factory=execution_factory,
+    )
     try:
         # 单次任务模式
         if arguments.task:
@@ -139,6 +173,26 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--workspace", type=Path, default=Path.cwd())
     result.add_argument("--env-file", default=".env", help="Explicit local dotenv file")
     result.add_argument("--model", help="DeepSeek model ID")
+    result.add_argument(
+        "--execution",
+        choices=("local", "sandbox"),
+        help="Use sandbox by default when a manager URL is configured",
+    )
+    result.add_argument("--agent-env-url", help="Agent-env Manager base URL")
+    result.add_argument(
+        "--upload",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Upload a workspace-relative file at sandbox startup (repeatable)",
+    )
+    result.add_argument(
+        "--export",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Export a sandbox file after a completed run (repeatable)",
+    )
     result.add_argument("--max-steps", type=int, default=20)
     result.add_argument("--model-timeout", type=float, default=60)
     result.add_argument("--tool-timeout", type=float, default=30)

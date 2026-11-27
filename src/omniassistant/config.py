@@ -13,6 +13,8 @@ class Settings:
     model: str = "deepseek-flash"
     context_window: int = 1_000_000
     thinking: bool = False
+    agent_env_url: str = ""
+    agent_env_token: str = field(default="", repr=False)
 
     @classmethod
     def load(cls, env_file: str = ".env") -> "Settings":
@@ -27,4 +29,6 @@ class Settings:
             model=os.getenv("OMNIASSISTANT_MODEL") or "deepseek-flash",
             context_window=int(os.getenv("OMNIASSISTANT_CONTEXT_WINDOW") or "1000000"),
             thinking=thinking == "true",
+            agent_env_url=os.getenv("OMNIASSISTANT_AGENT_ENV_URL", ""),
+            agent_env_token=os.getenv("OMNIASSISTANT_AGENT_ENV_TOKEN", ""),
         )

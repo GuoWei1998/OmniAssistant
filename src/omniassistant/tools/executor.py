@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from omniassistant.errors import EventLogError, ToolError
+from omniassistant.errors import EventLogError, ExecutionError, ToolError
 from omniassistant.events import RunEvents
 from omniassistant.models import (
     ApprovalHandler,
@@ -96,10 +96,15 @@ class ToolExecutor:
                 raise ToolError(
                     "invalid_arguments", "Arguments do not match the tool schema."
                 ) from error
-            prepared = tool.prepare(arguments, context)
+            async with asyncio.timeout(context.timeout_s):
+                prepared = await tool.prepare(arguments, context)
             if tool.requires_approval:
                 request = ApprovalRequest(
-                    call.call_id, call.name, arguments, str(context.workspace), prepared.preview
+                    call.call_id,
+                    call.name,
+                    arguments,
+                    context.environment if context.execution else str(context.workspace),
+                    prepared.preview,
                 )
                 self.events.emit("approval.requested", asdict(request), context.step_id)
                 approved = await self.approval.approve(request)
@@ -112,7 +117,9 @@ class ToolExecutor:
                     return ToolResult(
                         call.call_id, "denied", {"message": "Approval denied."}, "approval_denied"
                     )
-                if tool.prepare(arguments, context) != prepared:
+                async with asyncio.timeout(context.timeout_s):
+                    current = await tool.prepare(arguments, context)
+                if current != prepared:
                     raise ToolError("file_conflict", "Operation changed while awaiting approval.")
             await asyncio.sleep(0)
             self.events.emit(
@@ -120,6 +127,7 @@ class ToolExecutor:
                 {
                     "call_id": call.call_id,
                     "arguments": arguments,
+                    "environment": context.environment,
                 },
                 context.step_id,
             )
@@ -146,6 +154,8 @@ class ToolExecutor:
             return ToolResult(
                 call.call_id, "timeout", {"message": "Tool deadline exceeded."}, "tool_timeout"
             )
+        except ExecutionError:
+            raise
         except ToolError as error:
             return ToolResult(call.call_id, "error", {"message": str(error)}, error.code)
         except (OSError, UnicodeError) as error:

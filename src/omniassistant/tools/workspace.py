@@ -3,9 +3,30 @@
 import hashlib
 import os
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from omniassistant.errors import ToolError
+
+SKIP_DIRECTORIES = {".git", ".venv", ".omniassistant", "__pycache__"}
+
+
+def remote_path(value: str, *, allow_root: bool = False) -> str:
+    """Use the worker's POSIX paths and keep local secrets out of file transfers."""
+    path = PurePosixPath(value)
+    if (
+        not value
+        or "\0" in value
+        or "\\" in value
+        or path.is_absolute()
+        or ".." in path.parts
+        or any(
+            part in SKIP_DIRECTORIES or part == ".env" or part.startswith(".env.")
+            for part in path.parts
+        )
+        or (path == PurePosixPath(".") and not allow_root)
+    ):
+        raise ToolError("path_denied", "Use a permitted relative sandbox path.")
+    return path.as_posix()
 
 
 def resolve_path(workspace: Path, value: str) -> Path:

@@ -9,10 +9,16 @@ from pathlib import Path
 from omniassistant.errors import ToolError
 from omniassistant.models import ToolContext, ToolOutput, ToolSchema
 from omniassistant.tools.base import PreparedOperation, Tool, parameters
-from omniassistant.tools.workspace import content_hash, decode_text, read_bytes, resolve_path
+from omniassistant.tools.workspace import (
+    SKIP_DIRECTORIES,
+    content_hash,
+    decode_text,
+    read_bytes,
+    remote_path,
+    resolve_path,
+)
 
 PATH = {"type": "string", "minLength": 1, "description": "Relative workspace path"}
-SKIP_DIRECTORIES = {".git", ".venv", ".omniassistant", "__pycache__"}
 
 
 class ReadFile(Tool):
@@ -30,15 +36,20 @@ class ReadFile(Tool):
     )
 
     async def execute(self, arguments: dict, context: ToolContext) -> ToolOutput:
-        path = resolve_path(context.workspace, arguments["path"])
-        data = read_bytes(path, context.max_file_bytes)
+        if context.execution:
+            name = remote_path(arguments["path"])
+            data = await context.execution.read(name, context.max_file_bytes)
+        else:
+            path = resolve_path(context.workspace, arguments["path"])
+            name = path.relative_to(context.workspace).as_posix()
+            data = read_bytes(path, context.max_file_bytes)
         lines = decode_text(data).splitlines()
         start = arguments.get("start_line", 1) - 1
         end = start + arguments.get("max_lines", 200)
         selected = lines[start:end]
         return ToolOutput(
             {
-                "path": str(path.relative_to(context.workspace)),
+                "path": name,
                 "sha256": content_hash(data),
                 "total_lines": len(lines),
                 "text": "\n".join(
@@ -87,8 +98,38 @@ class WriteFile(Tool):
             raise ToolError("file_conflict", "The previously read file no longer exists.")
         return target, data, old
 
-    def prepare(self, arguments: dict, context: ToolContext) -> PreparedOperation:
-        target, _, old = self._check(arguments, context)
+    async def _check_remote(
+        self, arguments: dict, context: ToolContext
+    ) -> tuple[str, bytes, str, bool]:
+        execution = context.execution
+        assert execution is not None
+        target = remote_path(arguments["path"])
+        data = arguments["content"].encode("utf-8")
+        if len(data) > context.max_file_bytes:
+            raise ToolError("file_too_large", "New content exceeds the file size limit.")
+        decode_text(data)
+        expected = arguments.get("expected_hash")
+        try:
+            previous = await execution.read(target, context.max_file_bytes)
+        except ToolError as error:
+            if error.code != "file_unavailable":
+                raise
+            # The worker returns 404 for several conditions, not only absent files.
+            if expected is not None or await execution.exists(target):
+                raise ToolError(
+                    "file_conflict", "Cannot confirm the current file contents."
+                ) from error
+            return target, data, "", False
+        if expected != content_hash(previous):
+            raise ToolError("file_conflict", "Read the current file and use its sha256.")
+        return target, data, decode_text(previous), True
+
+    async def prepare(self, arguments: dict, context: ToolContext) -> PreparedOperation:
+        if context.execution:
+            target, _, old, exists = await self._check_remote(arguments, context)
+        else:
+            path, _, old = self._check(arguments, context)
+            target, exists = str(path), path.exists()
         diff = "".join(
             difflib.unified_diff(
                 old.splitlines(keepends=True),
@@ -97,9 +138,16 @@ class WriteFile(Tool):
                 tofile=arguments["path"],
             )
         )
-        return PreparedOperation(f"Target: {target}\n{diff}", (str(target), target.exists(), old))
+        return PreparedOperation(
+            f"Environment: {context.environment}\nTarget: {target!r}\n{diff}",
+            (target, exists, old),
+        )
 
     async def execute(self, arguments: dict, context: ToolContext) -> ToolOutput:
+        if context.execution:
+            target, data, _, _ = await self._check_remote(arguments, context)
+            await context.execution.write(target, data)
+            return ToolOutput({"path": target, "sha256": content_hash(data)})
         target, data, _ = self._check(arguments, context)
         mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
         descriptor, temporary = tempfile.mkstemp(prefix=".omni-write-", dir=target.parent)
@@ -132,6 +180,8 @@ class SearchCode(Tool):
     )
 
     async def execute(self, arguments: dict, context: ToolContext) -> ToolOutput:
+        if context.execution:
+            return await self._search_remote(arguments, context)
         root = resolve_path(context.workspace, arguments.get("path", "."))
         if not root.exists():
             raise ToolError("not_found", "Search path does not exist.")
@@ -170,5 +220,32 @@ class SearchCode(Tool):
                     if len(matches) == limit:
                         return ToolOutput({"matches": matches}, truncated=True)
                     matches.append({"path": str(relative), "line": number, "text": line[:2000]})
+                    truncated |= len(line) > 2000
+        return ToolOutput({"matches": matches}, truncated=truncated)
+
+    async def _search_remote(self, arguments: dict, context: ToolContext) -> ToolOutput:
+        execution = context.execution
+        assert execution is not None
+        root = remote_path(arguments.get("path", "."), allow_root=True)
+        paths, truncated = await execution.files(root)
+        matches = []
+        for path in paths:
+            try:
+                data = await execution.read(path, context.max_file_bytes)
+                lines = decode_text(data).splitlines()
+            except ToolError as error:
+                if error.code not in {
+                    "file_unavailable",
+                    "file_too_large",
+                    "binary_file",
+                    "encoding",
+                }:
+                    raise
+                continue
+            for number, line in enumerate(lines, 1):
+                if arguments["pattern"] in line:
+                    if len(matches) == arguments.get("max_results", 100):
+                        return ToolOutput({"matches": matches}, truncated=True)
+                    matches.append({"path": path, "line": number, "text": line[:2000]})
                     truncated |= len(line) > 2000
         return ToolOutput({"matches": matches}, truncated=truncated)

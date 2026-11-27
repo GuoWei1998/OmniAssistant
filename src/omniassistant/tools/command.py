@@ -7,7 +7,7 @@ import signal
 from omniassistant.errors import ToolError
 from omniassistant.models import ToolContext, ToolOutput, ToolSchema
 from omniassistant.tools.base import PreparedOperation, Tool, parameters
-from omniassistant.tools.workspace import resolve_path
+from omniassistant.tools.workspace import remote_path, resolve_path
 
 ENVIRONMENT_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
 
@@ -43,19 +43,40 @@ class ExecuteCommand(Tool):
         ),
     )
 
-    def prepare(self, arguments: dict, context: ToolContext) -> PreparedOperation:
-        if os.name != "posix":
-            raise ToolError("unsupported_platform", "Command execution requires POSIX.")
-        cwd = resolve_path(context.workspace, arguments.get("cwd", "."))
-        if not cwd.is_dir():
-            raise ToolError("invalid_cwd", "Command cwd must be an existing directory.")
+    async def prepare(self, arguments: dict, context: ToolContext) -> PreparedOperation:
         if any("\0" in item for item in arguments["argv"]):
             raise ToolError("invalid_arguments", "argv must not contain NUL bytes.")
         if not arguments["argv"][0]:
             raise ToolError("invalid_arguments", "The executable must not be empty.")
-        return PreparedOperation(f"cwd: {cwd}\nargv: {arguments['argv']!r}", (str(cwd),))
+        relative = arguments.get("cwd", ".")
+        if context.execution:
+            cwd = remote_path(relative, allow_root=True)
+        else:
+            if os.name != "posix":
+                raise ToolError("unsupported_platform", "Command execution requires POSIX.")
+            target = resolve_path(context.workspace, relative)
+            if not target.is_dir():
+                raise ToolError("invalid_cwd", "Command cwd must be an existing directory.")
+            cwd = str(target)
+        preview = f"Environment: {context.environment}\ncwd: {cwd!r}\nargv: {arguments['argv']!r}"
+        return PreparedOperation(preview, (context.environment, cwd))
 
     async def execute(self, arguments: dict, context: ToolContext) -> ToolOutput:
+        if context.execution:
+            output = await context.execution.command(
+                arguments["argv"],
+                remote_path(arguments.get("cwd", "."), allow_root=True),
+                context.timeout_s,
+                context.max_result_bytes // 4,
+            )
+            return ToolOutput(
+                {
+                    "exit_code": output.exit_code,
+                    "stdout": output.stdout.decode("utf-8", errors="replace"),
+                    "stderr": output.stderr.decode("utf-8", errors="replace"),
+                },
+                truncated=output.truncated,
+            )
         cwd = resolve_path(context.workspace, arguments.get("cwd", "."))
         environment = {key: os.environ[key] for key in ENVIRONMENT_KEYS if key in os.environ}
         creation = asyncio.create_task(

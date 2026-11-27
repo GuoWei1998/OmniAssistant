@@ -2,6 +2,8 @@
 
 v0.1 已实现单 Agent Coding CLI。CLI 负责交互与组装，Runtime 负责任务循环，模型适配和工具执行各自独立。设计依据见 [v0.1 设计](v0.1-design.md)。
 
+v0.2 可通过 `--execution sandbox` 接入 Agent-env。配置 `OMNIASSISTANT_AGENT_ENV_URL` 后，CLI 默认使用沙箱，可以通过 `--execution local` 显式选择本机。沙箱的文件输入和输出使用 `--upload` 与 `--export`。配置和部署验收见 [v0.2 设计](v0.2-design.md)及 [v0.2 验证指南](v0.2-verification.md)。
+
 ## 启动
 
 需要 Python 3.12+、uv，以及本地 POSIX 系统（macOS / Linux）。
@@ -95,4 +97,4 @@ uv build
 OMNIASSISTANT_LIVE_TEST=1 uv run pytest -m live -q
 ```
 
-真实 API 测试分别验证普通与思考模式的 `read_file` 往返；真实 CLI 用例在临时 Git 仓库中通过 PTY 驱动交互，只逐次批准指定函数修改与固定 unittest 命令，验证失败测试被修复。测试不会修改项目源码。当前实现未包含 Docker 隔离、持久会话、流式文本、后台任务和 Windows 命令执行。
+真实 API 测试分别验证普通与思考模式的 `read_file` 往返；真实 CLI 用例在临时 Git 仓库中通过 PTY 驱动交互，只逐次批准指定函数修改与固定 unittest 命令，验证失败测试被修复。测试不会修改项目源码。当前实现未包含持久会话、流式文本、后台任务和 Windows 本机命令执行。

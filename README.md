@@ -73,7 +73,7 @@ flowchart TB
     end
 
     Model["Model Provider<br/>Cloud API / vLLM / SGLang"]
-    Sandbox["Execution Provider<br/>Local / Docker / Kubernetes"]
+    Sandbox["Execution Workspace<br/>Local / Agent-env"]
     Obs["Observability & Evaluation<br/>Trace / Metrics / Replay"]
 
     Client --> Backend
@@ -153,7 +153,7 @@ Runtime 只依赖模型与执行环境的抽象接口，不直接依赖具体基
 
 ### 2.4 Sandbox Runtime
 
-为 Agent 提供安全、可控的工具执行环境。初期基于 Docker 实现，不自行开发底层容器运行时。
+为 Agent 提供受控的工具执行环境。v0.2 接入独立的 Agent-env，由其连接 Docker 或 Kubernetes，OmniAssistant 通过工作区接口使用文件和命令能力。
 
 核心功能：
 
@@ -222,7 +222,7 @@ Runtime 只依赖模型与执行环境的抽象接口，不直接依赖具体基
 |---|---|---|
 | Agent Runtime | Python（自研） | 接入 MCP / Skills 生态；按需拆分为独立 Runtime Service |
 | Model Provider | DeepSeek 云端 API | 本地 vLLM / SGLang |
-| Sandbox | Docker SDK | Go Sandbox Service / Kubernetes |
+| Sandbox | Agent-env HTTP（Docker / Kubernetes） | 网络策略、租约与环境预热 |
 | Backend | Python / FastAPI | 按需演进为 Java / Spring Boot |
 | Persistence | 内存会话（v0.1） | 按需引入 SQLite，再考虑 MySQL / PostgreSQL |
 | Cache | 暂不引入 | Redis |
@@ -291,18 +291,13 @@ V0.1 使用内存会话，用 JSONL 保存详细执行事件；后续按需引�
 
 **目标：为 Agent 提供独立、可控的代码执行环境。**
 
-- [ ] 定义 Execution Provider 接口（`Local` 与 `Docker` 两种实现）
-- [ ] Sandbox 创建与销毁
-- [ ] Workspace 挂载与隔离
-- [ ] Sandbox 内 Shell 执行
-- [ ] 文件读写与同步
-- [ ] 命令超时与取消
-- [ ] CPU / Memory 资源限制
-- [ ] 基础网络访问策略
-- [ ] Sandbox 日志收集
-- [ ] 异常退出后的资源清理
+- [x] 通过工作区接口接入 Agent-env，支持本机和沙箱两种模式
+- [x] Run 级沙箱创建与释放
+- [x] 文件工具与命令共享远程工作区，支持显式上传和导出
+- [x] 命令超时、取消和沙箱生命周期日志
+- [ ] 在已部署的 Docker / Kubernetes 实例上验证连接、执行和资源回收
 
-**验收标准：** Agent 能在受限的独立容器中执行代码任务；任务结束后环境被正常清理；Agent 无法访问宿主机敏感资源。
+镜像、资源限制和网络策略由 Agent-env 部署配置决定。接入方式见 [V0.2 设计](docs/v0.2-design.md)，服务器部署验收见 [V0.2 验证指南](docs/v0.2-verification.md)。
 
 **建议周期：1–2 周**
 

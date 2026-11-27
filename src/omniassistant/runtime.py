@@ -8,8 +8,15 @@ from pathlib import Path
 from uuid import uuid4
 
 from omniassistant.context import ContextManager
-from omniassistant.errors import ContextLimitError, EventLogError, ModelError
+from omniassistant.errors import (
+    ContextLimitError,
+    EventLogError,
+    ExecutionError,
+    ModelError,
+    ToolError,
+)
 from omniassistant.events import EventSink, JsonlEventSink, RunEvents
+from omniassistant.execution import ExecutionWorkspace
 from omniassistant.models import (
     ApprovalHandler,
     Message,
@@ -59,6 +66,7 @@ class AgentRuntime:
         *,
         observer: Callable[[dict], None] | None = None,
         sink_factory: Callable[[Path], EventSink] = JsonlEventSink,
+        execution_factory: Callable[[Session, RunEvents], ExecutionWorkspace] | None = None,
     ):
         self.provider = provider
         self.registry = registry
@@ -66,6 +74,7 @@ class AgentRuntime:
         self.approval = approval
         self.observer = observer
         self.sink_factory = sink_factory
+        self.execution_factory = execution_factory
         self._running = False
 
     async def run(self, session: Session, task: str, config: RunConfig) -> RunResult:
@@ -91,10 +100,14 @@ class AgentRuntime:
         sink = None
         events = None
         pending_batch = False
+        execution = None
+        export_path = None
         self._running = True
         try:
             sink = self.sink_factory(path)
             events = RunEvents(sink, session.session_id, run_id, self.observer)
+            if self.execution_factory is not None:
+                execution = self.execution_factory(session, events)
             events.emit(
                 "run.started",
                 {
@@ -102,10 +115,15 @@ class AgentRuntime:
                     "workspace": str(session.workspace),
                     "user_id": session.user_id,
                     "config": asdict(config),
+                    "environment": execution.label if execution else "local",
                 },
             )
             executor = ToolExecutor(self.registry, self.approval, events)
-            context = ContextManager(session.workspace, capabilities.context_window)
+            context = ContextManager(
+                session.workspace,
+                capabilities.context_window,
+                environment=execution.label if execution else "local",
+            )
             for step in range(1, config.max_steps + 1):
                 steps = step
                 events.emit("step.started", {}, step)
@@ -137,6 +155,7 @@ class AgentRuntime:
                         config.tool_timeout_s,
                         config.max_file_bytes,
                         config.max_result_bytes,
+                        execution,
                     )
                     results = await executor.execute_batch(
                         response.message.tool_calls, tool_context
@@ -160,6 +179,9 @@ class AgentRuntime:
                 except EventLogError:
                     step_reason = "log_error"
                     raise
+                except ExecutionError as error:
+                    step_reason = error.code
+                    raise
                 finally:
                     events.emit(
                         "step.finished",
@@ -172,6 +194,14 @@ class AgentRuntime:
                     )
             else:
                 status, reason = "limited", "max_steps"
+            if execution is not None and status == "completed":
+                try:
+                    exported = await execution.export(path.parent / "exports")
+                except (OSError, TimeoutError, ToolError) as error:
+                    raise ExecutionError(
+                        "sandbox_export", f"Could not export workspace files: {error}"
+                    ) from error
+                export_path = str(exported) if exported else None
         except asyncio.CancelledError:
             status, reason = "cancelled", "user_cancelled"
         except ContextLimitError as error:
@@ -179,6 +209,8 @@ class AgentRuntime:
         except ModelError as error:
             status = "limited" if error.code == "context_budget" else "failed"
             reason, error_message = error.code, str(error)
+        except ExecutionError as error:
+            status, reason, error_message = "failed", error.code, str(error)
         except Exception as error:
             status = "failed"
             reason = "log_error" if isinstance(error, EventLogError) else "internal_error"
@@ -186,12 +218,39 @@ class AgentRuntime:
             # Infrastructure failures may have prevented recording an executed outcome.
             session.usable = False
         finally:
+            if execution is not None:
+                cleanup = asyncio.create_task(execution.close())
+                try:
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        await cleanup
+                        status, reason = "cancelled", "user_cancelled"
+                except (ExecutionError, EventLogError) as error:
+                    if status != "cancelled":
+                        status = "failed"
+                        reason = error.code if isinstance(error, ExecutionError) else "log_error"
+                    error_message = str(error)
+                    session.usable = False
+                except Exception as error:
+                    if status != "cancelled":
+                        status, reason = "failed", "internal_error"
+                    error_message = f"Workspace cleanup failed: {type(error).__name__}."
+                    session.usable = False
             if pending_batch:
                 session.usable = False
             if session.usable:
                 session.history = history
             result = RunResult(
-                run_id, status, reason, steps, usage, str(path), final_text, error_message
+                run_id,
+                status,
+                reason,
+                steps,
+                usage,
+                str(path),
+                final_text,
+                error_message,
+                export_path,
             )
             if events is not None:
                 try:
@@ -207,6 +266,7 @@ class AgentRuntime:
                         str(path),
                         final_text,
                         "Could not record run completion.",
+                        export_path,
                     )
             if sink is not None and hasattr(sink, "close"):
                 try:

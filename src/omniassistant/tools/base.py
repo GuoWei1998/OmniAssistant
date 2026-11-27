@@ -18,7 +18,7 @@ class Tool(ABC):
     schema: ToolSchema
     requires_approval = False
 
-    def prepare(self, arguments: dict, context: ToolContext) -> PreparedOperation:
+    async def prepare(self, arguments: dict, context: ToolContext) -> PreparedOperation:
         return PreparedOperation()
 
     @abstractmethod
