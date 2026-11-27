@@ -24,7 +24,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-使用方式、配置和代码结构见 [开发指南](docs/development.md)，执行流程与接口约定见 [v0.1 设计](docs/v0.1-design.md)，测试结果见 [验收记录](docs/v0.1-acceptance.md)。
+使用方式、配置和代码结构见 [开发指南](docs/development.md)；`local` 与 `sandbox` 两种工具执行方式的选择、命令与示例见 [使用指南](docs/usage.md)；执行流程与接口约定见 [v0.1 设计](docs/v0.1-design.md)，测试结果见 [验收记录](docs/v0.1-acceptance.md)。
 
 ## 目录
 
