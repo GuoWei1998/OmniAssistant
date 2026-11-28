@@ -68,6 +68,25 @@ def test_wrong_answer_can_complete_and_still_fail(tmp_path):
     assert (row["run_status"], row["verdict"]) == ("completed", "fail")
 
 
+def test_fenced_answer_is_accepted(tmp_path):
+    row = asyncio.run(
+        run_trial(
+            get_case("cli-entry"),
+            1,
+            tmp_path,
+            RunConfig(),
+            Limits(),
+            FakeProvider(
+                response(
+                    text='**证据：**\n```json\n{"file": "launcher.py", "function": "start"}\n```'
+                )
+            ),
+            None,
+        )
+    )
+    assert (row["run_status"], row["verdict"]) == ("completed", "pass")
+
+
 @pytest.mark.parametrize("grader_broken", [False, True])
 def test_live_trial_grades_export_in_separate_worker(tmp_path, grader_broken):
     case = get_case("fix-empty-input")

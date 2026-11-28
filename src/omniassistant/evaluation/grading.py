@@ -35,11 +35,27 @@ except Exception:
 WorkspaceFactory = Callable[[Path, RunEvents, tuple[str, ...], tuple[str, ...]], ExecutionWorkspace]
 
 
+def json_object(text: str):
+    """Parse the JSON object a model answered with, tolerating prose and code fences."""
+    candidates = [text]
+    for marker in ("```json", "```"):
+        if marker in text:
+            start = text.index(marker) + len(marker)
+            end = text.find("```", start)
+            if end != -1:
+                candidates.append(text[start:end])
+    if "{" in text and text.rfind("}") > text.index("{"):
+        candidates.append(text[text.index("{") : text.rfind("}") + 1])
+    for candidate in candidates:
+        try:
+            return json.loads(candidate)
+        except (ValueError, RecursionError):
+            continue
+    return None
+
+
 def json_fields(text: str, fields: dict) -> dict[str, bool]:
-    try:
-        obj = json.loads(text)
-    except (ValueError, RecursionError):
-        obj = None
+    obj = json_object(text)
     return {
         key: isinstance(obj, dict)
         and key in obj
