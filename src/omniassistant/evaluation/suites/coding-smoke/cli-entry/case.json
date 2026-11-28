@@ -1,0 +1,23 @@
+{
+  "id": "cli-entry",
+  "version": 1,
+  "task": "根据项目的 console_scripts 配置找到启动入口。只返回 JSON 对象，file 为实现文件路径，function 为入口函数名。",
+  "inputs": [
+    "pyproject.toml",
+    "launcher.py"
+  ],
+  "outputs": [],
+  "grader": {
+    "kind": "answer",
+    "fields": {
+      "file": [
+        "launcher.py",
+        "./launcher.py"
+      ],
+      "function": [
+        "start"
+      ]
+    }
+  },
+  "read": "pyproject.toml"
+}

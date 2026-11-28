@@ -8,7 +8,7 @@
 
 除了"Agent 能不能完成任务"，项目同样关注执行过程的**可靠性、安全性、可恢复性与性能**。
 
-> **当前状态：** 已实现 v0.1 Coding CLI、DeepSeek 适配器与基础工具，已通过离线测试、真实 DeepSeek API 与 CLI 端到端验收。后续版本内容仍是规划。
+> **当前状态：** 已实现 v0.2 沙箱执行和 v0.3 评测体系。用 `uv run omni-eval run` 运行离线回归，用 `--profile deepseek-sandbox` 评估真实模型。详见[评测使用指南](docs/usage.md#运行-v03-评测)。
 
 ## 本地开发
 
@@ -305,7 +305,7 @@ V0.1 使用内存会话，用 JSONL 保存详细执行事件；后续按需引�
 
 | 阶段 | 方向 |
 |---|---|
-| V0.3 | 可观测与评测：结构化 Trace、固定任务集、成功率 / Token / 延迟指标 |
+| V0.3 | [可观测与评测设计](docs/v0.3-design.md)：结构化 Trace、固定任务集、成功率 / Token / 延迟指标 |
 | V0.4 | Context 与 Memory：上下文压缩、会话持久化、Checkpoint 与任务恢复 |
 | V0.5 | Backend：FastAPI、用户鉴权、Session / Task 管理、SSE |
 | V0.6 | Research Agent：Web Search / Fetch、文档解析、报告生成 |

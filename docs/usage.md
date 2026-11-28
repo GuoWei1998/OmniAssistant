@@ -21,9 +21,11 @@ CLI 在启动时组装 `execution_factory`（`src/omniassistant/cli.py`），Run
 # cli.py 中的分派逻辑（简化）
 mode = arguments.execution or ("sandbox" if manager_url else "local")
 if mode == "sandbox":
+
     def execution_factory(session, events):
-        return AgentEnvWorkspace(manager_url, session.workspace, events,
-                                 uploads, exports, manager_token=token)
+        return AgentEnvWorkspace(
+            manager_url, session.workspace, events, uploads, exports, manager_token=token
+        )
 else:
     execution_factory = None
 ```
@@ -107,3 +109,28 @@ bash examples/run_sandbox.sh /tmp/demo-workspace
 ```
 
 部署验收的完整流程见 [v0.2 验证指南](v0.2-verification.md)，沙箱接入设计见 [v0.2 设计](v0.2-design.md)。
+
+## 运行 v0.3 评测
+
+在项目根目录执行。默认的 `offline` 模式使用固定的模型响应和真实 Agent Loop，适合在提交代码前检查工具、审批和评分器。每次执行都会新建实验目录，进度写到 stderr，结束时显示分类通过数和报告路径。
+
+```sh
+uv sync --locked
+uv run omni-eval run --suite coding-smoke --profile offline
+```
+
+评估模型实际完成任务的能力时，沿用 v0.2 的 `OMNIASSISTANT_API_KEY`、`OMNIASSISTANT_AGENT_ENV_URL` 和可选 Manager token。Worker 镜像需要提供 `python3` 和支持 `-print0` 的 `find`。下例会对 5 道能力题各调用模型 3 次独立完成任务，每次任务可发起多轮模型请求并产生 API 费用。单独的审批回归题由离线模式执行。`--environment-id` 可填部署中实际使用的 Worker 镜像摘要，便于识别环境变化。
+
+```sh
+uv run omni-eval run --profile deepseek-sandbox --repeat 3
+```
+
+每次尝试使用新会话和新工作区。代码修复题会在另一个新沙箱中加载导出文件、调用待测函数，评测进程逐项核对返回值。只允许写入题目指定文件。允许执行公开测试的题目会在任务中给出固定命令。用 `--model` 切换 DeepSeek 模型，用 `--max-steps`、`--trial-timeout` 和 `--grader-timeout` 设置步数、单次任务和评分时限（秒）。运行退出码为 0 表示全部通过，1 表示有失败、错误或配置问题，130 表示取消。
+
+默认实验目录为 `.omniassistant/evals/<experiment_id>/`。先看 `report.json` 的 `by_category` 和 `per_case`。再按题号、尝试序号在 `trials.jsonl` 查 `verdict`、逐项断言 `checks` 以及相对于实验目录的 `log`、`artifacts`。其中 `fail` 表示任务未达到要求，`error` 表示运行环境或评分过程出错。`manifest.json` 保存任务集摘要、模型、预算与执行环境。原始 Run 日志留在每次尝试的独立工作区，程序评分沙箱的生命周期日志保存在对应尝试下的 `grading-events.jsonl`。
+
+把两次运行打印的实验目录传给 `compare`，即可按题和尝试序号查看通过状态、步数、Token 和耗时变化。任务集或环境有差异时会显示两份汇总。`run` 和 `compare` 都支持 `--json`。
+
+```sh
+uv run omni-eval compare "$BASELINE_DIR" "$CANDIDATE_DIR"
+```

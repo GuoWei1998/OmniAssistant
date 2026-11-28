@@ -1,0 +1,36 @@
+{
+  "id": "fix-client",
+  "version": 1,
+  "task": "更新 client.py 中的 summarize 以适配 catalog.lookup 的新返回格式。保持 summarize(key) 返回标签字符串，未知 key 返回 unknown。可运行 python3 test_public.py。",
+  "inputs": [
+    "catalog.py",
+    "client.py",
+    "test_public.py"
+  ],
+  "outputs": [
+    "client.py"
+  ],
+  "grader": {
+    "kind": "python",
+    "module": "client",
+    "function": "summarize",
+    "examples": [
+      [
+        "known",
+        "ok",
+        "Ready"
+      ],
+      [
+        "second",
+        "wait",
+        "Waiting"
+      ],
+      [
+        "fallback",
+        "missing",
+        "unknown"
+      ]
+    ]
+  },
+  "read": "client.py"
+}

@@ -197,6 +197,8 @@ class AgentRuntime:
             if execution is not None and status == "completed":
                 try:
                     exported = await execution.export(path.parent / "exports")
+                except ExecutionError:
+                    raise
                 except (OSError, TimeoutError, ToolError) as error:
                     raise ExecutionError(
                         "sandbox_export", f"Could not export workspace files: {error}"

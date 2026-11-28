@@ -321,3 +321,34 @@ def test_unavailable_manager_cannot_trigger_local_command(tmp_path):
 def test_transfer_rejects_sensitive_or_outside_paths(path):
     with pytest.raises(ValueError):
         transfer_paths([path])
+
+
+@pytest.mark.parametrize("listing_fails", [False, True])
+def test_export_confirms_missing_file_or_reports_infrastructure_error(tmp_path, listing_fails):
+    api = AgentEnvFixture()
+    api.cursor_lost = listing_fails
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api.reply)) as client:
+            runtime = AgentRuntime(
+                FakeProvider(
+                    response(call("read_file", {"path": "absent"})), response(text="Done")
+                ),
+                coding_tools(),
+                Approval(),
+                execution_factory=lambda session, events: AgentEnvWorkspace(
+                    MANAGER,
+                    session.workspace,
+                    events,
+                    exports=("absent",),
+                    manager_token="manager-secret",
+                    client=client,
+                ),
+            )
+            return await runtime.run(Session(tmp_path), "Provide file", RunConfig())
+
+    result = asyncio.run(scenario())
+    assert result.status == "failed"
+    assert result.stop_reason == (
+        "sandbox_command_unknown" if listing_fails else "missing_deliverable"
+    )

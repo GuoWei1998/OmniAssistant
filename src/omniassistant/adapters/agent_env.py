@@ -393,13 +393,22 @@ class AgentEnvWorkspace:
         if not self.exports:
             return None
         if not self.ready:
-            raise ExecutionError("sandbox_export", "The run did not create a remote workspace.")
+            raise ExecutionError(
+                "missing_deliverable", "The run did not create a remote workspace."
+            )
         temporary = Path(tempfile.mkdtemp(prefix=".exports-", dir=destination.parent))
         try:
             transferred = 0
             async with asyncio.timeout(60):
                 for name in self.exports:
-                    data = await self.read(name, min(FILE_LIMIT, TRANSFER_LIMIT - transferred))
+                    try:
+                        data = await self.read(name, min(FILE_LIMIT, TRANSFER_LIMIT - transferred))
+                    except ToolError as error:
+                        if error.code == "file_unavailable" and not await self.exists(name):
+                            raise ExecutionError(
+                                "missing_deliverable", f"Export file is missing: {name}"
+                            ) from error
+                        raise
                     transferred += len(data)
                     output = temporary / name
                     output.parent.mkdir(parents=True, exist_ok=True)

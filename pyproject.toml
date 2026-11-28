@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "omniassistant"
-version = "0.2.0.dev0"
+version = "0.3.0.dev0"
 description = "An extensible personal AI assistant, starting with a coding agent CLI."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -12,6 +12,7 @@ dependencies = ["httpx>=0.28,<1", "jsonschema>=4.23,<5", "python-dotenv>=1,<2"]
 
 [project.scripts]
 omniassistant = "omniassistant.cli:main"
+omni-eval = "omniassistant.evaluation.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/omniassistant"]

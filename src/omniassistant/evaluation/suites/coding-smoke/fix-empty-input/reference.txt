@@ -1,0 +1,3 @@
+def normalize(text):
+    words = text.split()
+    return words[0].lower() if words else ""

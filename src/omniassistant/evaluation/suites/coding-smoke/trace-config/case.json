@@ -1,0 +1,25 @@
+{
+  "id": "trace-config",
+  "version": 1,
+  "task": "找出 TIMEOUT 的定义文件及调用 connect 时消费该配置的模块。只返回 JSON，source 和 consumer 均为文件路径。",
+  "inputs": [
+    "settings.py",
+    "network.py",
+    "app.py"
+  ],
+  "outputs": [],
+  "grader": {
+    "kind": "answer",
+    "fields": {
+      "source": [
+        "settings.py",
+        "./settings.py"
+      ],
+      "consumer": [
+        "network.py",
+        "./network.py"
+      ]
+    }
+  },
+  "read": "network.py"
+}
