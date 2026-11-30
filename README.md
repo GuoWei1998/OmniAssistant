@@ -301,13 +301,16 @@ V0.1 使用内存会话，用 JSONL 保存详细执行事件；后续按需引�
 
 **建议周期：1–2 周**
 
+### V0.3 — Coding Agent 评测
+
+通过固定任务集、独立评分器和逐题实验对比验证 Agent 的任务完成情况。实现与验收方式见 [v0.3 评测设计](docs/v0.3-design.md)。
+
 ### 后续方向（草案，待细化）
 
 | 阶段 | 方向 |
 |---|---|
-| V0.3 | [可观测与评测设计](docs/v0.3-design.md)：结构化 Trace、固定任务集、成功率 / Token / 延迟指标 |
 | V0.4 | Context 与 Memory：上下文压缩、会话持久化、Checkpoint 与任务恢复 |
-| V0.5 | Backend：FastAPI、用户鉴权、Session / Task 管理、SSE |
+| V0.5 | Backend：FastAPI、用户鉴权、Session / Task 管理、SSE。后端接入后再规划运行指标 |
 | V0.6 | Research Agent：Web Search / Fetch、文档解析、报告生成 |
 | V0.7+ | MCP / Skills、本地模型接入、异步 Worker、Web UI、Personal Assistant |
 
