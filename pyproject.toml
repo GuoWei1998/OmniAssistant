@@ -12,7 +12,6 @@ dependencies = ["httpx>=0.28,<1", "jsonschema>=4.23,<5", "python-dotenv>=1,<2"]
 
 [project.scripts]
 omniassistant = "omniassistant.cli:main"
-omni-eval = "omniassistant.evaluation.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/omniassistant"]
@@ -24,7 +23,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "evaluation/tests"]
 addopts = "-ra"
 markers = ["live: opt-in tests that call the paid DeepSeek API"]
 

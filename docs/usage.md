@@ -112,25 +112,30 @@ bash examples/run_sandbox.sh /tmp/demo-workspace
 
 ## 运行 v0.3 评测
 
-在项目根目录执行。默认的 `offline` 模式使用固定的模型响应和真实 Agent Loop，适合在提交代码前检查工具、审批和评分器。每次执行都会新建实验目录，进度写到 stderr，结束时显示分类通过数和报告路径。
+在项目根目录准备两个环境。应用环境负责运行 OmniAssistant，评测环境单独安装 SWE-bench。需有 Git、Docker CLI、运行中的本地 Docker Engine，以及可访问 Hugging Face、GitHub、镜像仓库和模型 API 的网络。配置项目 `.env` 中的 DeepSeek 凭据和模型。全量推理会发起多轮计费请求，评分会下载或构建大量镜像；建议使用有充足磁盘的 Linux x86-64 机器。
 
 ```sh
 uv sync --locked
-uv run omni-eval run --suite coding-smoke --profile offline
+uv venv --python 3.12 evaluation/.venv
+uv pip install --python evaluation/.venv/bin/python -r evaluation/swe_bench/requirements.txt
+evaluation/.venv/bin/python -m evaluation.run swe-bench --output .omniassistant/evals/full-01
 ```
 
-评估模型实际完成任务的能力时，沿用 v0.2 的 `OMNIASSISTANT_API_KEY`、`OMNIASSISTANT_AGENT_ENV_URL` 和可选 Manager token。Worker 镜像需要提供 `python3` 和支持 `-print0` 的 `find`。下例会对 5 道能力题各调用模型 3 次独立完成任务，每次任务可发起多轮模型请求并产生 API 费用。单独的审批回归题由离线模式执行。`--environment-id` 可填部署中实际使用的 Worker 镜像摘要，便于识别环境变化。
+默认对全部 2,294 题依次推理，再以两个评分 worker 运行官方 harness。同一目录复用数据快照、仓库缓存和已落盘的预测。可以按阶段执行，或恢复中断的实验：
 
 ```sh
-uv run omni-eval run --profile deepseek-sandbox --repeat 3
+evaluation/.venv/bin/python -m evaluation.run swe-bench --phase predict --output .omniassistant/evals/full-01
+evaluation/.venv/bin/python -m evaluation.run swe-bench --phase grade --workers 4 --output .omniassistant/evals/full-01
 ```
 
-每次尝试使用新会话和新工作区。代码修复题会在另一个新沙箱中加载导出文件、调用待测函数，评测进程逐项核对返回值。只允许写入题目指定文件。允许执行公开测试的题目会在任务中给出固定命令。用 `--model` 切换 DeepSeek 模型，用 `--max-steps`、`--trial-timeout` 和 `--grader-timeout` 设置步数、单次任务和评分时限（秒）。运行退出码为 0 表示全部通过，1 表示有失败、错误或配置问题，130 表示取消。
-
-默认实验目录为 `.omniassistant/evals/<experiment_id>/`。先看 `report.json` 的 `by_category` 和 `per_case`。再按题号、尝试序号在 `trials.jsonl` 查 `verdict`、逐项断言 `checks` 以及相对于实验目录的 `log`、`artifacts`。其中 `fail` 表示任务未达到要求，`error` 表示运行环境或评分过程出错。`manifest.json` 保存任务集摘要、模型、预算与执行环境。原始 Run 日志留在每次尝试的独立工作区，程序评分沙箱的生命周期日志保存在对应尝试下的 `grading-events.jsonl`。
-
-把两次运行打印的实验目录传给 `compare`，即可按题和尝试序号查看通过状态、步数、Token 和耗时变化。任务集或环境有差异时会显示两份汇总。`run` 和 `compare` 都支持 `--json`。
+快速试跑可用 `--sample-ratio` 指定比例，范围为 `0 < 比例 ≤ 1`，题数向上取整。例如随机抽取 1%（23 题）：
 
 ```sh
-uv run omni-eval compare "$BASELINE_DIR" "$CANDIDATE_DIR"
+evaluation/.venv/bin/python -m evaluation.run swe-bench --sample-ratio 0.01 --seed 42 --output .omniassistant/evals/sample-01
 ```
+
+新实验省略 `--seed` 会随机抽题；相同数据快照和种子可复现实验选题。样本 ID 保存在 `manifest.json`，同目录续跑或单独评分可省略抽样参数。抽样报告的解决率以实际抽中题数为分母。
+
+用 `--timeout` 指定单题推理秒数，`--retry-errors` 重试已记录的推理错误。`--namespace none` 使用本机构建的官方评分镜像。新模型、适配器或推理环境使用新的输出目录。内置适配器默认用 `python:3.12` 执行 Agent 的命令，可通过 `OMNI_EVAL_IMAGE` 指定其他推理镜像。对于自定义 Agent，`--agent` 接受可执行文件路径，协议见 [v0.3 设计](v0.3-design.md)。
+
+完成后查看 `summary.json` 的 `resolved_rate`、`agent_errors` 和 `errors`，沿 `official_report` 查看官方逐题 ID 清单。存在推理或评分错误时全流程返回非零，并保留已生成的结果。
