@@ -139,3 +139,23 @@ evaluation/.venv/bin/python -m evaluation.run swe-bench --sample-ratio 0.01 --se
 用 `--timeout` 指定单题推理秒数，`--retry-errors` 重试已记录的推理错误。`--namespace none` 使用本机构建的官方评分镜像。新模型、适配器或推理环境使用新的输出目录。内置适配器默认用 `python:3.12` 执行 Agent 的命令，可通过 `OMNI_EVAL_IMAGE` 指定其他推理镜像。对于自定义 Agent，`--agent` 接受可执行文件路径，协议见 [v0.3 设计](v0.3-design.md)。
 
 完成后查看 `summary.json` 的 `resolved_rate`、`agent_errors` 和 `errors`，沿 `official_report` 查看官方逐题 ID 清单。存在推理或评分错误时全流程返回非零，并保留已生成的结果。
+
+## v0.4 会话与上下文
+
+在工作区根目录的 `AGENTS.md` 中填写项目约定，例如测试命令。交互会话还会读取
+`~/.omniassistant/AGENTS.md`；单次任务采用相同规则，SWE-bench 只加载题目工作区的文件。
+会话开始时固定这些指令，使用 `/new` 或恢复会话时重新加载。
+
+```sh
+uv run omniassistant --workspace .
+uv run omniassistant --workspace . --resume last
+uv run omniassistant --workspace . --resume "$SESSION_ID" "继续验证上一次的修复"
+```
+
+交互时用 `/context` 查看输入估算、校准量、触发线、硬上限和最近一次普通模型请求的缓存命中率；
+`/compact 保留失败测试和已经尝试的方法` 会发起一次带重点的摘要。自动清理和摘要的开关及阈值见
+[.env.example](../.env.example)。清理或摘要事件可在终端和 Run 的 `events.jsonl` 查看。
+
+会话 ID 是 `.omniassistant/sessions/` 中 JSONL 文件的文件名（去掉扩展名）。恢复会话后，
+工具从新任务继续执行；若上个 Run 异常退出，应先检查工作区和已发生的改动。沙箱每个 Run
+重新创建，按需要重新指定上传文件。

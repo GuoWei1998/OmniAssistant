@@ -82,6 +82,7 @@ async def main():
                     "version": __version__,
                     "model": settings.model,
                     "thinking": settings.thinking,
+                    **settings.context_options(),
                     "context_window": settings.context_window,
                     "image": os.environ.get("OMNI_EVAL_IMAGE", "python:3.12"),
                 }
@@ -103,6 +104,8 @@ async def main():
             provider,
             registry,
             BenchmarkApproval(),
+            include_global_instructions=False,
+            session_directory=archive / "sessions",
             sink_factory=lambda path: JsonlEventSink(archive / path.parent.name / path.name),
         )
         task = (
@@ -110,7 +113,9 @@ async def main():
             "Commands run in a disposable, network-isolated Docker container.\n\n"
             + sys.stdin.read()
         )
-        result = await runtime.run(Session(Path.cwd()), task, RunConfig(model=settings.model))
+        result = await runtime.run(
+            Session(Path.cwd()), task, RunConfig(model=settings.model, **settings.context_options())
+        )
         print(f"{result.run_id} {result.status} {result.stop_reason}", flush=True)
         # A budget-limited agent may still have produced a valid partial patch.
         if result.stop_reason in {"http_error", "log_error", "internal_error"}:

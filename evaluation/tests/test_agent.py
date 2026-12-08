@@ -2,7 +2,6 @@ import asyncio
 import io
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 from evaluation.agents import omniassistant_agent as adapter
 from omniassistant.models import Message, ModelCapabilities, ModelResponse, ToolCall
@@ -16,6 +15,8 @@ def test_builtin_adapter_runs_real_loop_and_archives_log(tmp_path, monkeypatch):
             return ModelCapabilities(True, 1000000)
 
         async def complete(self, request):
+            assert "private-global-instruction" not in request.messages[0].content
+            assert "benchmark-project-instruction" in request.messages[0].content
             if request.messages[-1].role == "tool":
                 return ModelResponse(Message("assistant", "done"), "stop")
             call = ToolCall(
@@ -28,8 +29,13 @@ def test_builtin_adapter_runs_real_loop_and_archives_log(tmp_path, monkeypatch):
 
     work = tmp_path / "repo"
     work.mkdir()
+    home = tmp_path / "home"
+    (home / ".omniassistant").mkdir(parents=True)
+    (home / ".omniassistant/AGENTS.md").write_text("private-global-instruction")
+    (work / "AGENTS.md").write_text("benchmark-project-instruction")
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.chdir(work)
-    settings = SimpleNamespace(
+    settings = adapter.Settings(
         api_key="test",
         model="test",
         base_url="http://unused",
@@ -43,4 +49,5 @@ def test_builtin_adapter_runs_real_loop_and_archives_log(tmp_path, monkeypatch):
     assert asyncio.run(adapter.main()) == 0
     assert Path("new.txt").read_text() == "fix"
     assert len(list((tmp_path / "runs").glob("*/events.jsonl"))) == 1
+    assert not (work / ".omniassistant").exists()
     assert closed == [True]

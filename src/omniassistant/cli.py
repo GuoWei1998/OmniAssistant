@@ -13,6 +13,7 @@ from omniassistant.config import Settings
 from omniassistant.models import ApprovalRequest, RunConfig, RunResult, Session
 from omniassistant.providers.deepseek import DeepSeekProvider
 from omniassistant.runtime import AgentRuntime
+from omniassistant.session_store import INTERRUPTED, SessionStore
 from omniassistant.tools import coding_tools
 
 EXIT_CODES = {"completed": 0, "failed": 1, "limited": 2, "cancelled": 130}
@@ -56,6 +57,12 @@ def show_progress(event: dict):
     kind, data = event["type"], event["data"]
     if kind == "step.started":
         print(f"[step {event['step_id']}] Requesting model…", file=sys.stderr)
+    elif kind.startswith("context."):
+        print(
+            f"[{kind}] {data['before']} → {data['after']} tokens"
+            + (f" ({data['error']})" if "error" in data else ""),
+            file=sys.stderr,
+        )
     elif kind == "tool.called":
         print(f"[tool] {data['name']}", file=sys.stderr)
     elif kind == "tool.finished":
@@ -88,12 +95,20 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         settings = replace(settings, model=arguments.model)
     config = RunConfig(
         model=settings.model,
+        **settings.context_options(),
         max_steps=arguments.max_steps,
         model_timeout_s=arguments.model_timeout,
         tool_timeout_s=arguments.tool_timeout,
         max_output_tokens=arguments.max_output_tokens,
     )
-    session = Session(arguments.workspace)
+    store = SessionStore(arguments.workspace / ".omniassistant/sessions")
+    session = (
+        store.load(arguments.workspace, arguments.resume)
+        if arguments.resume
+        else Session(arguments.workspace)
+    )
+    if session.interrupted:
+        print(INTERRUPTED, file=sys.stderr)
     if not arguments.task and not sys.stdin.isatty():
         raise ValueError("Pass a task argument when stdin is not interactive.")
     manager_url = arguments.agent_env_url or settings.agent_env_url
@@ -135,12 +150,13 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         execution_factory=execution_factory,
     )
     try:
+        runtime.context(session, config, mode)
         # 单次任务模式
         if arguments.task:
             result = await runtime.run(session, arguments.task, config)
             show_result(result, arguments.json)
             return EXIT_CODES[result.status]
-        print("OmniAssistant — /exit to quit, /new to reset the session.", file=sys.stderr)
+        print("OmniAssistant — /context, /compact [focus], /new, /exit.", file=sys.stderr)
         # 交互会话模式
         exit_code = 0
         while True:
@@ -152,13 +168,29 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                 return exit_code
             if task == "/new":
                 session = Session(arguments.workspace)
+                runtime.context(session, config, mode)
                 continue
             if not task:
                 continue
             if not session.usable:
                 print("Use /new: this session has an unknown outcome.", file=sys.stderr)
                 continue
-            result = await runtime.run(session, task, config)
+            if task == "/context":
+                manager = runtime.context(session, config, mode)
+                print(
+                    json.dumps(
+                        manager.report(session.history, runtime.registry.schemas(), config),
+                        indent=2,
+                    ),
+                    file=sys.stderr,
+                )
+                continue
+            command = task.split(maxsplit=1)
+            if command[0] == "/compact":
+                focus = command[1] if len(command) > 1 else ""
+                result = await runtime.run(session, "", config, compact_focus=focus)
+            else:
+                result = await runtime.run(session, task, config)
             show_result(result, arguments.json)
             exit_code = EXIT_CODES[result.status]
             if result.status == "cancelled":
@@ -169,8 +201,9 @@ async def run_cli(arguments: argparse.Namespace) -> int:
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="A coding agent for trusted local repositories.")
-    result.add_argument("task", nargs="?", help="Task text; omit for an in-memory chat session")
+    result.add_argument("task", nargs="?", help="Task text; omit for an interactive session")
     result.add_argument("--workspace", type=Path, default=Path.cwd())
+    result.add_argument("--resume", metavar="ID|last", help="Resume a saved workspace session")
     result.add_argument("--env-file", default=".env", help="Explicit local dotenv file")
     result.add_argument("--model", help="DeepSeek model ID")
     result.add_argument(

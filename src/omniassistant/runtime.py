@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from omniassistant.context import ContextManager
+from omniassistant.context.instructions import load_instructions
 from omniassistant.errors import (
     ContextLimitError,
     EventLogError,
@@ -29,6 +30,7 @@ from omniassistant.models import (
     ToolContext,
     Usage,
 )
+from omniassistant.session_store import INTERRUPTED, SessionStore
 from omniassistant.tools.base import ToolRegistry
 from omniassistant.tools.executor import ToolExecutor
 
@@ -64,10 +66,14 @@ class AgentRuntime:
         registry: ToolRegistry,
         approval: ApprovalHandler,
         *,
+        include_global_instructions: bool = True,
+        session_directory: Path | None = None,
         observer: Callable[[dict], None] | None = None,
         sink_factory: Callable[[Path], EventSink] = JsonlEventSink,
         execution_factory: Callable[[Session, RunEvents], ExecutionWorkspace] | None = None,
     ):
+        self.include_global_instructions = include_global_instructions
+        self.session_directory = session_directory
         self.provider = provider
         self.registry = registry
         self.registry.freeze()
@@ -77,12 +83,26 @@ class AgentRuntime:
         self.execution_factory = execution_factory
         self._running = False
 
-    async def run(self, session: Session, task: str, config: RunConfig) -> RunResult:
+    def context(self, session, config, environment):
+        if session.instructions is None:
+            session.instructions = load_instructions(
+                session.workspace, self.include_global_instructions
+            )
+        return ContextManager(
+            session.workspace,
+            self.provider.capabilities(config.model).context_window,
+            environment=environment,
+            session=session,
+        )
+
+    async def run(
+        self, session: Session, task: str, config: RunConfig, *, compact_focus: str | None = None
+    ) -> RunResult:
         if self._running:
             raise ValueError("This runtime already has an active run.")
         if not session.usable:
             raise ValueError("Session has an unknown tool outcome; start a new session.")
-        if not task.strip():
+        if compact_focus is None and not task.strip():
             raise ValueError("Task must not be empty.")
         if session.model is not None and session.model != config.model:
             raise ValueError("Start a new session to change the model.")
@@ -91,7 +111,13 @@ class AgentRuntime:
             raise ValueError(f"Unsupported tool-calling model: {config.model}")
         run_id = uuid4().hex
         path = session.workspace / ".omniassistant" / "runs" / run_id / "events.jsonl"
-        history = [*session.history, Message("user", task)]
+        store = SessionStore(
+            self.session_directory or session.workspace / ".omniassistant/sessions"
+        )
+        additions = [Message("user", INTERRUPTED)] if session.interrupted else []
+        if compact_focus is None:
+            additions.append(Message("user", task))
+        history = [*session.history, *additions]
         session.model = config.model
         steps, usage = 0, Usage()
         has_usage = False
@@ -100,6 +126,7 @@ class AgentRuntime:
         sink = None
         events = None
         pending_batch = False
+        journal = None
         execution = None
         export_path = None
         self._running = True
@@ -119,22 +146,51 @@ class AgentRuntime:
                 },
             )
             executor = ToolExecutor(self.registry, self.approval, events)
-            context = ContextManager(
-                session.workspace,
-                capabilities.context_window,
-                environment=execution.label if execution else "local",
-            )
-            for step in range(1, config.max_steps + 1):
+            context = self.context(session, config, execution.label if execution else "local")
+            tools = self.registry.schemas()
+            journal = store.acquire(session)
+            store.start(session, run_id, additions)
+            session.interrupted = False
+
+            def record(kind, **fields):
+                store.append(session.session_id, kind, **fields)
+
+            async def complete(request):
+                nonlocal usage, has_usage
+                response = await self._complete(request, config, events, step)
+                usage = usage.plus(response.usage) if has_usage else response.usage
+                has_usage = True
+                return response
+
+            def emit(kind, data):
+                events.emit(kind, data, step)
+
+            step = None
+            if compact_focus is not None:
+                await context.fit(
+                    history,
+                    tools,
+                    config,
+                    complete,
+                    record,
+                    emit,
+                    reason="manual",
+                    focus=compact_focus,
+                )
+                context.build(history, tools, config)
+                status, reason = "completed", "manual_compact"
+
+            step_range = range(1, config.max_steps + 1) if compact_focus is None else ()
+            for step in step_range:
                 steps = step
                 events.emit("step.started", {}, step)
                 started = time.monotonic()
                 step_status = "failed"
                 step_reason = "internal_error"
                 try:
-                    request = context.build(history, self.registry.schemas(), config)
-                    response = await self._complete(request, config, events, step)
-                    usage = usage.plus(response.usage) if has_usage else response.usage
-                    has_usage = True
+                    response = await context.complete_step(
+                        history, tools, config, complete, record, emit
+                    )
                     if response.finish_reason == "length":
                         status, reason, step_status = "limited", "output_tokens", "limited"
                         step_reason = "output_tokens"
@@ -143,6 +199,7 @@ class AgentRuntime:
                     if response.message.content:
                         final_text = response.message.content
                     if not response.message.tool_calls:
+                        record("messages", messages=[asdict(response.message)])
                         status, reason, step_status = "completed", "stop", "completed"
                         step_reason = "stop"
                         break
@@ -160,7 +217,9 @@ class AgentRuntime:
                     results = await executor.execute_batch(
                         response.message.tool_calls, tool_context
                     )
-                    history.extend(result.message() for result in results)
+                    batch = [result.message() for result in results]
+                    record("messages", messages=[asdict(m) for m in [response.message, *batch]])
+                    history.extend(batch)
                     pending_batch = False
                     if any(result.status == "cancelled" for result in results):
                         raise asyncio.CancelledError
@@ -193,8 +252,9 @@ class AgentRuntime:
                         step,
                     )
             else:
-                status, reason = "limited", "max_steps"
-            if execution is not None and status == "completed":
+                if compact_focus is None:
+                    status, reason = "limited", "max_steps"
+            if execution is not None and status == "completed" and compact_focus is None:
                 try:
                     exported = await execution.export(path.parent / "exports")
                 except ExecutionError:
@@ -257,6 +317,13 @@ class AgentRuntime:
             if events is not None:
                 try:
                     events.emit("run.finished", asdict(result))
+                    if session.usable and journal is not None:
+                        store.append(
+                            session.session_id,
+                            "finished",
+                            run_id=run_id,
+                            last_usage=asdict(session.last_usage),
+                        )
                 except Exception:
                     session.usable = False
                     result = RunResult(
@@ -270,6 +337,11 @@ class AgentRuntime:
                         "Could not record run completion.",
                         export_path,
                     )
+            if journal is not None:
+                try:
+                    session.journal_size = journal.seek(0, 2)
+                finally:
+                    journal.close()
             if sink is not None and hasattr(sink, "close"):
                 try:
                     sink.close()
@@ -285,7 +357,7 @@ class AgentRuntime:
         return result
 
     async def _complete(
-        self, request: ModelRequest, config: RunConfig, events: RunEvents, step: int
+        self, request: ModelRequest, config: RunConfig, events: RunEvents, step: int | None
     ) -> ModelResponse:
         for attempt in range(config.max_retries + 1):
             events.emit(

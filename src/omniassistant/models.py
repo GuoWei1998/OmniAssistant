@@ -92,7 +92,16 @@ class RunConfig:
     max_file_bytes: int = 1024 * 1024
     max_result_bytes: int = 20 * 1024
 
+    context_limit: int = 200_000
+    compact_threshold: float = 0.8
+    retain_ratio: float = 0.2
+    auto_compact: bool = True
+
     def __post_init__(self):
+        if type(self.context_limit) is not int or self.context_limit <= 0:
+            raise ValueError("context_limit must be a positive integer.")
+        if not 0 < self.retain_ratio < self.compact_threshold < 1:
+            raise ValueError("Expected 0 < retain_ratio < compact_threshold < 1.")
         if not self.model.strip():
             raise ValueError("Model must not be empty.")
         for name in ("max_steps", "model_timeout_s", "tool_timeout_s", "max_output_tokens"):
@@ -120,6 +129,12 @@ class Session:
     history: list[Message] = field(default_factory=list)
     usable: bool = True
     model: str | None = None
+    instructions: str | None = None
+    last_usage: Usage = field(default_factory=Usage)
+    # Input estimate for the last ordinary request, before provider calibration.
+    last_estimate: int | None = None
+    interrupted: bool = False
+    journal_size: int = 0
 
     def __post_init__(self):
         self.workspace = self.workspace.resolve(strict=True)
