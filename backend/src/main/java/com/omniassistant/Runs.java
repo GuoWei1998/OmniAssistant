@@ -1,0 +1,373 @@
+package com.omniassistant;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.*;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+class Runs {
+
+    final Db db;
+    final Realtime realtime;
+
+    @org.springframework.beans.factory.annotation.Value("${omni.lease-seconds:60}")
+    int leaseSeconds;
+
+    Runs(Db db, Realtime realtime) {
+        this.db = db;
+        this.realtime = realtime;
+    }
+
+    static boolean active(Object status) {
+        return Set.of("queued", "running", "waiting_approval").contains(status);
+    }
+
+    Map<String, Object> lock(String id) {
+        return db.one("select * from runs where id=? for update", id);
+    }
+
+    void owner(Map<String, Object> r, String user) {
+        if (!user.equals(r.get("user_id"))) throw Db.missing();
+    }
+
+    void event(String run, String source, String kind, Object payload) {
+        var added = db.rows(
+            """
+            insert into run_events(run_id,seq,source_id,kind,payload)
+            select ?,coalesce(max(seq),0)+1,?,?,?::jsonb from run_events where run_id=?
+            on conflict(run_id,source_id) do nothing returning seq
+            """,
+            run,
+            source,
+            kind,
+            db.encode(payload),
+            run
+        );
+        if (!added.isEmpty()) realtime.committed(
+            run,
+            ((Number) added.getFirst().get("seq")).longValue(),
+            kind,
+            payload
+        );
+    }
+
+    static String digest(String data) {
+        try {
+            return HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(
+                    data.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                )
+            );
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Transactional
+    public Object submit(String user, String session, String kind, String key, JsonNode body) {
+        if (key.isBlank() || key.length() > 128) throw Db.bad("Invalid Idempotency-Key");
+        var s = db.one("select * from sessions where id=? and user_id=? for update", session, user);
+        String task = kind.equals("task") ? Db.text(body, "task", 64000) : body.path("focus").asText("");
+        String snapshot = body.path("snapshot_id").asText("");
+        List<String> paths = new ArrayList<>();
+        var exports = body.get("export_paths");
+        if (exports != null && !exports.isArray()) throw Db.bad("Invalid export_paths");
+        if (exports != null) exports.forEach(n -> paths.add(n.asText()));
+        FilesApi.paths(paths);
+        String fingerprint = digest(db.encode(List.of(kind, task, snapshot, paths)));
+        var previous = db.rows(
+            "select id,request_hash from runs where session_id=? and request_key=?",
+            session,
+            key
+        );
+        if (!previous.isEmpty()) {
+            if (!fingerprint.equals(previous.getFirst().get("request_hash"))) throw Db.conflict(
+                "Idempotency key already used"
+            );
+            return Map.of("run_id", previous.getFirst().get("id"));
+        }
+        if (
+            !s.get("status").equals("ACTIVE") ||
+            !db
+                .rows(
+                    "select id from runs where session_id=? and status in ('queued','running','waiting_approval')",
+                    session
+                )
+                .isEmpty()
+        ) throw Db.conflict("Session unavailable");
+        if (kind.equals("task") || !snapshot.isEmpty()) db.one(
+            "select id from workspace_snapshots where workspace_id=? and id=?",
+            s.get("workspace_id"),
+            snapshot
+        );
+        var config = db.one("select * from model_configs where model_id=? and enabled", s.get("model_id"));
+        var quota = db.one(
+            """
+            select daily_token_limit, (select coalesce(sum(coalesce(input_tokens,0)::bigint+coalesce(output_tokens,0)),0)
+            from runs where user_id=? and finished_at>=date_trunc('day',now(),'UTC')) as used from users where id=?
+            """,
+            user,
+            user
+        );
+        if (
+            quota.get("daily_token_limit") instanceof Number limit &&
+            ((Number) quota.get("used")).longValue() >= limit.longValue()
+        ) throw new org.springframework.web.server.ResponseStatusException(
+            org.springframework.http.HttpStatus.TOO_MANY_REQUESTS,
+            "Quota exhausted"
+        );
+        String id = Db.id();
+        db.sql.update(
+            """
+            insert into runs(id,user_id,session_id,kind,task,status,request_key,request_hash,model_id,config_snapshot,snapshot_id,export_paths)
+            values(?,?,?,?,?,'queued',?,?,?,?::jsonb,nullif(?,''),?::jsonb)
+            """,
+            id,
+            user,
+            session,
+            kind,
+            task,
+            key,
+            fingerprint,
+            s.get("model_id"),
+            db.encode(config),
+            snapshot,
+            db.encode(paths)
+        );
+        db.sql.update(
+            "insert into outbox(id,run_id,topic,payload) values(?,?,'agent.run.dispatch',?::jsonb)",
+            Db.id(),
+            id,
+            db.encode(Map.of("version", 1, "run_id", id))
+        );
+        event(
+            id,
+            "submission",
+            kind.equals("task") ? "user.message" : "compact.requested",
+            Map.of("text", task)
+        );
+        return Map.of("run_id", id);
+    }
+
+    @Transactional
+    public Object claim(String id, String attempt, String worker) {
+        var r = lock(id);
+        if ("queued".equals(r.get("status"))) {
+            db.sql.update(
+                "update runs set status='running',attempt_id=?,worker_id=?,lease_until=now()+(? * interval '1 second'),started_at=now() where id=?",
+                attempt,
+                worker,
+                leaseSeconds,
+                id
+            );
+            event(id, "started", "run.started", Map.of());
+        } else if (!authorized(r, attempt)) return Map.of("granted", false, "status", r.get("status"));
+        var snap = r.get("snapshot_id") == null
+            ? List.of()
+            : db
+                  .one("select manifest from workspace_snapshots where id=?", r.get("snapshot_id"))
+                  .get("manifest");
+        return Map.of(
+            "granted",
+            true,
+            "run_id",
+            id,
+            "session_id",
+            r.get("session_id"),
+            "kind",
+            r.get("kind"),
+            "task",
+            r.get("task"),
+            "snapshot_id",
+            Objects.toString(r.get("snapshot_id"), ""),
+            "manifest",
+            snap,
+            "config",
+            r.get("config_snapshot"),
+            "exports",
+            r.get("export_paths")
+        );
+    }
+
+    boolean authorized(Map<String, Object> r, String attempt) {
+        return (
+            active(r.get("status")) &&
+            attempt.equals(r.get("attempt_id")) &&
+            r.get("cancel_requested_at") == null &&
+            ((Timestamp) r.get("lease_until")).toInstant().isAfter(Instant.now())
+        );
+    }
+
+    @Transactional
+    public Object control(String id, String attempt, String sandbox) {
+        var r = lock(id);
+        boolean allowed = authorized(r, attempt);
+        if (allowed) db.sql.update(
+            "update runs set lease_until=now()+(? * interval '1 second'),sandbox_id=coalesce(?,sandbox_id) where id=?",
+            leaseSeconds,
+            sandbox,
+            id
+        );
+        return Map.of("allowed", allowed, "cancelled", r.get("cancel_requested_at") != null);
+    }
+
+    @Transactional
+    public void cancel(String id, String user, boolean admin) {
+        var r = lock(id);
+        if (!admin) owner(r, user);
+        if (!active(r.get("status"))) return;
+        db.sql.update(
+            "update runs set cancel_requested_at=coalesce(cancel_requested_at,now()) where id=?",
+            id
+        );
+        event(id, "cancel", "run.cancel_requested", Map.of("decided_by", user));
+        closeApprovals(id);
+        if ("queued".equals(r.get("status"))) {
+            db.sql.update("update runs set status='cancelled',finished_at=now() where id=?", id);
+            event(id, "finish", "run.finished", Map.of("status", "cancelled"));
+        }
+    }
+
+    void closeApprovals(String id) {
+        db.sql.update(
+            "update tool_approvals set status='cancelled',decided_at=now() where run_id=? and status='pending'",
+            id
+        );
+    }
+
+    @Transactional
+    public void requested(JsonNode b) {
+        String id = b.path("run_id").asText(),
+            approval = b.path("approval_id").asText();
+        var r = lock(id);
+        if (!authorized(r, b.path("attempt_id").asText())) return;
+        int added = db.sql.update(
+            """
+            insert into tool_approvals(id,run_id,step_no,call_id,tool_name,preview,expires_at)
+            values(?,?,?,?,?,?,to_timestamp(?)) on conflict do nothing
+            """,
+            approval,
+            id,
+            b.path("step").asInt(),
+            Db.text(b, "call_id", 512),
+            Db.text(b, "tool", 64),
+            b.path("preview").asText(),
+            b.path("deadline").asLong()
+        );
+        if (added == 0) return;
+        db.sql.update("update runs set status='waiting_approval' where id=?", id);
+        event(
+            id,
+            "approval:" + approval,
+            "approval.requested",
+            Map.of(
+                "approval_id",
+                approval,
+                "tool",
+                b.path("tool").asText(),
+                "preview",
+                b.path("preview").asText()
+            )
+        );
+    }
+
+    @Transactional
+    public String decision(String run, String approval, String user, String desired) {
+        var r = lock(run);
+        if (user != null) owner(r, user);
+        var a = db.one("select * from tool_approvals where id=? and run_id=?", approval, run);
+        String state = (String) a.get("status");
+        if (state.equals("pending")) {
+            if (!((Timestamp) a.get("expires_at")).toInstant().isAfter(Instant.now())) desired = "timeout";
+            if (desired != null) {
+                state = desired;
+                db.sql.update(
+                    "update tool_approvals set status=?,decided_by=?,decided_at=now() where id=?",
+                    state,
+                    user,
+                    approval
+                );
+                db.sql.update(
+                    "update runs set status='running' where id=? and status='waiting_approval'",
+                    run
+                );
+                event(
+                    run,
+                    "decision:" + approval,
+                    "approval.resolved",
+                    Map.of("approval_id", approval, "status", state)
+                );
+            }
+        } else if (desired != null && !desired.equals(state)) throw Db.conflict(
+            "Approval already resolved"
+        );
+        return state;
+    }
+
+    @Transactional
+    public void accept(JsonNode b, boolean result) {
+        String run = Db.text(b, "run_id", 36);
+        var r = lock(run);
+        if (
+            !active(r.get("status")) || !Objects.equals(r.get("attempt_id"), b.path("attempt_id").asText())
+        ) return;
+        if (result) db.sql.update("update runs set pending_result=?::jsonb where id=?", db.encode(b), run);
+        else {
+            long n = b.path("number").asLong();
+            long count = workerCount(run);
+            if (n > count + 1) throw new IllegalStateException("Await earlier event");
+            if (n == count + 1) event(run, "worker:" + n, Db.text(b, "type", 64), b.path("data"));
+        }
+        JsonNode receipt = result ? b : (JsonNode) r.get("pending_result");
+        if (receipt == null || workerCount(run) < receipt.path("last_number").asLong()) return;
+        String status = receipt.path("status").asText();
+        if (
+            !Set.of("completed", "failed", "limited", "interrupted", "cancelled").contains(status)
+        ) throw Db.bad("Unknown result");
+        if (r.get("cancel_requested_at") != null && !status.equals("interrupted")) status = "cancelled";
+        var u = receipt.path("usage");
+        db.sql.update(
+            """
+            update runs set status=?,stop_reason=?,steps=?,input_tokens=?,output_tokens=?,cache_hit_tokens=?,final_text=?,error_message=?,
+            artifact_manifest=?::jsonb,pending_result=null,finished_at=now() where id=?
+            """,
+            status,
+            receipt.path("stop_reason").asText(),
+            receipt.path("steps").asInt(),
+            counter(u, "input"),
+            counter(u, "output"),
+            counter(u, "cache_hit"),
+            receipt.path("final_text").asText(""),
+            receipt.path("error").asText(""),
+            db.encode(receipt.path("artifacts")),
+            run
+        );
+        db.sql.update(
+            "update sessions set context_snapshot=?::jsonb,updated_at=now() where id=?",
+            db.encode(receipt.path("context_report")),
+            r.get("session_id")
+        );
+        closeApprovals(run);
+        event(
+            run,
+            "finish",
+            "run.finished",
+            Map.of("status", status, "text", receipt.path("final_text").asText(""))
+        );
+    }
+
+    long workerCount(String run) {
+        return db.sql.queryForObject(
+            "select count(*) from run_events where run_id=? and source_id like 'worker:%'",
+            Long.class,
+            run
+        );
+    }
+
+    Integer counter(JsonNode u, String key) {
+        return u.path(key).isNumber() ? u.path(key).asInt() : null;
+    }
+}

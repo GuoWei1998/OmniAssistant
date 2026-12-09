@@ -29,3 +29,6 @@ htmlcov/
 
 # ref code
 ref/
+# Web service builds
+backend/target/
+node_modules/

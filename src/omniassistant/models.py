@@ -186,6 +186,7 @@ class ApprovalRequest:
     arguments: dict
     workspace: str
     preview: str
+    step: int = 0
 
 
 class ApprovalHandler(Protocol):
@@ -203,3 +204,4 @@ class RunResult:
     final_text: str = ""
     error: str | None = None
     export_path: str | None = None
+    context_report: dict | None = None

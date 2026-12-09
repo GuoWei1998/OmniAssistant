@@ -159,3 +159,160 @@ uv run omniassistant --workspace . --resume "$SESSION_ID" "继续验证上一次
 会话 ID 是 `.omniassistant/sessions/` 中 JSONL 文件的文件名（去掉扩展名）。恢复会话后，
 工具从新任务继续执行；若上个 Run 异常退出，应先检查工作区和已发生的改动。沙箱每个 Run
 重新创建，按需要重新指定上传文件。
+
+## v0.5 Web 工作台
+
+在项目根目录的 `.env` 填写 [.env.example](../.env.example) 中的四个服务密钥。每个密钥可以用 `openssl rand -hex 32` 单独生成。配置 DeepSeek 凭据和从 Worker 容器可达的 Agent-env Manager 地址。需要初始管理员时设置 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD`（至少 12 个字符）。首次创建账号后可设置 `ALLOW_REGISTRATION=false` 并重新启动 backend。
+
+```sh
+docker compose --env-file .env -f deploy/docker-compose.yml up --build -d
+```
+
+打开 [本地工作台](http://127.0.0.1:8080)。在「工作区」中创建工作区，选择代码文件并核对仓库相对路径，保存快照。在「对话」中新建会话，选择快照，填写任务和预期导出文件。写文件和执行命令时，工作台显示一次性审批。刷新后仍可查看待办审批、运行状态和已完成的产物。下一次 Run 的输入由所选快照决定。
+
+四个 Compose 数据卷类别分别存放业务数据库、中间件数据、快照及产物、Worker 私有日志。Worker 可以在支持跨进程文件锁的共享卷上扩容。管理员在管理页查看用户、Run、模型和用量。每日额度按 UTC 当日已结算用量在提交时检查。模型价格单位为每百万 token，未知用量在报表中单独统计。
+
+### 本机开发与测试
+
+```sh
+uv sync --locked
+uv run pytest -q
+mvn -f backend/pom.xml package
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
+
+隔离集成测试需要 Java 21、Docker Compose、构建好的后端 JAR 和 Python Worker 依赖。测试脚本创建专属 Compose 项目和临时凭据，使用随机回环端口，结束时移除该测试项目的容器与卷。测试使用真实 PostgreSQL、RabbitMQ、Redis 和本机 HTTP 模型及沙箱替身。
+
+```sh
+uv pip install --python .venv/bin/python -r src/omniassistant/worker/requirements.txt
+.venv/bin/python deploy/test_stack.py
+```
+
+Docker Hub 不可用时可通过 `RABBIT_IMAGE` 配置 RabbitMQ 镜像地址。开发时单独启动前端可运行 `BACKEND_URL=http://127.0.0.1:8080 npm --prefix frontend run dev`。前端代理将 `/api` 转交给后端。
+
+如需同时验收浏览器工作台，先构建前端并把 `OMNI_TEST_BROWSER` 设为本机 Chrome 可执行文件路径，再运行同一个测试脚本。浏览器会使用临时配置和测试账号完成注册、上传、刷新后审批及下载。
+
+### macOS 从零启动并完成一次 Web 验收
+
+以下命令在 zsh 执行。如果只想先验证代码，可直接跳到第 6 步。若希望亲自在网页发起任务并使用自己的 DeepSeek 和 Agent-env，请从第 1 步开始。
+
+#### 1. 准备 Docker 和项目目录
+
+启动 Docker Desktop，等待引擎就绪，再打开终端执行：
+
+```sh
+cd /Users/guowei/Code/OmniAssistant
+docker info --format '{{.ServerVersion}}'
+docker compose version
+```
+
+第一条 Docker 命令应输出服务端版本。通过 Compose 启动时，Java、Node.js 和 Python 由镜像提供。首次构建需要能下载基础镜像、Maven、npm 和 Python 依赖。
+
+#### 2. 配置根目录的 .env
+
+如果已经用 CLI 跑通过 DeepSeek，保留现有配置。下面的命令只在文件不存在时复制模板：
+
+```sh
+test -f .env || (umask 077 && cp .env.example .env)
+open -e .env
+```
+
+对照下表在文件中补齐或修改同名条目。四个服务密钥各运行一次 `openssl rand -hex 32`，将各自的结果填入对应项。已经初始化过的服务请沿用原值。
+
+| 配置项 | 本机测试怎么填 |
+| --- | --- |
+| `PGPASSWORD`、`MQ_PASSWORD`、`JWT_KEY`、`WORKER_TOKEN` | 分别用于 PostgreSQL、RabbitMQ、签发登录令牌和 Worker 调用后端。使用四个独立生成的十六进制字符串 |
+| `OMNIASSISTANT_API_KEY` | 填已验证的 DeepSeek API Key。已有 `DEEPSEEK_API_KEY` 时也支持沿用 |
+| `OMNIASSISTANT_AGENT_ENV_URL` | 填已部署的 Agent-env Manager 基础地址，带协议和端口。若 Manager 在这台 Mac 上，可填 `http://host.docker.internal:实际端口` |
+| `OMNIASSISTANT_AGENT_ENV_TOKEN` | Manager 前面的网关要求 Bearer Token 时填写 |
+| `WEB_PORT` | 默认 `8080`。若本机 Manager 已占用 8080，可改为 `18080` |
+| `ALLOW_REGISTRATION` | 首次手动注册保留 `true` |
+| `ADMIN_USERNAME`、`ADMIN_PASSWORD` | 要查看管理页时一起填写，选择独立管理员用户名，密码至少 12 个字符。启动后直接用这组凭据登录 |
+
+这里有两个不同的 Worker。Compose 中的 OmniAssistant Worker 负责接任务；Agent-env 返回的沙箱 Worker 负责读写文件和执行命令。前者必须能访问 Manager **以及 Manager 返回的沙箱地址**。特别是远程 Manager 返回 `127.0.0.1` 时，这个地址在 Compose 容器内会指向它自己，需要在 Agent-env 侧提供可达的路由。
+
+#### 3. 构建并检查工作台
+
+在项目根目录定义一个快捷命令。后续示例沿用它，新开终端时需重新执行前两行：
+
+```sh
+cd /Users/guowei/Code/OmniAssistant
+omniweb() { docker compose --env-file .env -f deploy/docker-compose.yml "$@"; }
+omniweb config --quiet
+omniweb up --build -d
+omniweb ps
+omniweb port frontend 80
+```
+
+`config --quiet` 成功时无输出。正常情况下 `postgres`、`redis`、`rabbit`、`backend`、`worker`、`frontend` 六项都在运行，PostgreSQL 和 RabbitMQ 会显示 healthy。端口以最后一条输出为准。等后端启动后，在同一个终端检查：
+
+```sh
+web="http://$(omniweb port frontend 80)"
+curl -s -o /dev/null -w '首页 HTTP %{http_code}\n' "$web/"
+curl -s -o /dev/null -w '未登录访问 API HTTP %{http_code}\n' "$web/api/v1/auth/me"
+open "$web"
+```
+
+首页预期 **200**，未登录的身份接口预期 **401**。二者同时符合，说明前端静态资源和 Nginx 到后端的代理都已就绪。刚启动时 API 短暂返回 502，可稍等后重试。
+
+#### 4. 在网页完成一个可核对的任务
+
+1. 在终端运行 `mkdir -p ~/Downloads/omni-web-demo`，再运行 `printf 'original\n' > ~/Downloads/omni-web-demo/sample.txt` 准备输入文件。
+2. 在登录页点「创建账号」→「注册并登录」，或直接使用第 2 步配置的管理员账号。
+3. 点「创建第一个工作区」，命名为 `web-smoke`。选择刚准备的 `sample.txt`，确认相对路径为 `sample.txt`，点「保存快照」，等到显示「已保存快照」。
+4. 点「新建会话」，填写名称后点「创建会话」。展开「快照与导出文件」，确认选中了刚保存的快照，在「导出相对路径，每行一个」填入 `sample.txt`。
+5. 在「任务」中输入下方提示词并提交。这一步会调用真实 DeepSeek API。
+
+   > 读取 sample.txt，然后使用 write_file 将文件内容改成单独一行 verified。写完后再读取一次确认，最后告诉我确认结果。
+
+6. 当页面展示写文件审批时，检查目标路径和变更内容。可以先刷新页面，确认审批仍在，再点「批准一次」。
+7. 等任务完成，点「下载 sample.txt」，打开**下载的产物**，确认内容是 `verified`。最初上传的文件仍保留 `original`。在「用量」中查看本次运行的统计。
+
+#### 5. 查看日志、停止和下次启动
+
+```sh
+omniweb logs --tail=100 backend worker
+omniweb logs -f worker
+```
+
+按 Ctrl+C 退出日志跟踪。常见问题可以按发生位置定位：
+
+| 现象 | 从哪里查 |
+| --- | --- |
+| `config --quiet` 提示变量 required | 检查根目录 .env 中四个服务密钥是否都已填写并保存 |
+| 启动提示端口被占用 | 更改 .env 中的 WEB_PORT，重新执行 `omniweb up -d`，再查询前端端口 |
+| 首页正常，但 API 持续返回 502 | 查看 `omniweb logs --tail=100 backend postgres rabbit`，确认后端已连上数据库和消息队列 |
+| 任务一直排队 | 检查 `omniweb ps` 和 Worker 日志；管理员可在管理页查看在线 Worker 数量 |
+| 已登录但任务报告 DeepSeek HTTP 401 | 检查 Worker 使用的模型凭据。修改 .env 后运行 `omniweb up -d worker` 使容器加载新值 |
+| 工具调用时出现沙箱连接错误 | 从 OmniAssistant Worker 容器视角检查 Manager 和沙箱 Worker 的地址。浏览器可打开 Manager 只证明宿主机可达 |
+
+结束和恢复使用同一个项目目录及 .env：
+
+```sh
+omniweb down       # 停止服务，保留数据库、快照和产物卷
+omniweb up -d      # 下次继续使用已有镜像和数据
+```
+
+#### 6. 可选：不使用真实模型和沙箱的自动验收
+
+准备 Docker Desktop、uv、JDK 21 和 Maven。先用 `mvn -v` 和 `java -version` 确认都使用 Java 21。在项目根目录执行：
+
+```sh
+uv sync --locked
+.venv/bin/python -m pytest -q
+mvn -f backend/pom.xml package
+uv pip install --python .venv/bin/python -r src/omniassistant/worker/requirements.txt
+.venv/bin/python deploy/test_stack.py
+```
+
+最后一条会独立启动临时 PostgreSQL、RabbitMQ 和 Redis，运行本机后端 JAR 和 Python Worker，并使用测试用的模型和 Agent-env HTTP 服务。预期 pytest 汇总出现 `1 passed`，随后脚本清理临时容器和卷。这个流程可以与第 3 步的工作台并存。
+
+若还要自动走一遍浏览器注册、上传、刷新后审批和下载流程，准备好 Node.js 22.12 或更高的 22.x、npm 和本机 Chrome，然后执行：
+
+```sh
+npm --prefix frontend ci
+npm --prefix frontend run build
+OMNI_TEST_BROWSER='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
+  .venv/bin/python deploy/test_stack.py
+```

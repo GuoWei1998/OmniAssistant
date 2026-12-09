@@ -223,15 +223,15 @@ Runtime 只依赖模型与执行环境的抽象接口，不直接依赖具体基
 | Agent Runtime | Python（自研） | 接入 MCP / Skills 生态；按需拆分为独立 Runtime Service |
 | Model Provider | DeepSeek 云端 API | 本地 vLLM / SGLang |
 | Sandbox | Agent-env HTTP（Docker / Kubernetes） | 网络策略、租约与环境预热 |
-| Backend | Python / FastAPI | 按需演进为 Java / Spring Boot |
-| Persistence | 内存会话（v0.1） | 按需引入 SQLite，再考虑 MySQL / PostgreSQL |
-| Cache | 暂不引入 | Redis |
-| Message Queue | 暂不引入 | RabbitMQ / Redis Streams |
+| Backend | v0.5 Java / Spring Boot | 用户、会话、任务和管理后台 |
+| Persistence | 内存会话（v0.1） | v0.4 会话 JSONL；v0.5 PostgreSQL 业务数据与 Web 回放 |
+| Cache | 本地 CLI 无缓存服务依赖 | v0.5 Redis 通知与缓存 |
+| Message Queue | 暂不引入 | v0.5 RabbitMQ 异步派发与结果回传 |
 | Observability | JSONL Events | OpenTelemetry / Prometheus / Grafana |
 | Frontend | CLI | Web Chat / Admin Dashboard |
 | Deployment | Local / Docker Compose | 多服务部署 |
 
-初期使用 Python 实现完整系统。随着项目演进，再将 Backend、Sandbox 等模块逐步独立，并根据实际需求引入 Java 和 Go——语言切换以"确有收益或学习价值"为前提，不为换而换。
+Python 负责 Agent Runtime 和本地 CLI。v0.5 规划由 Java 管理业务状态，Python Worker 复用现有 Runtime 执行任务。
 
 ## 4. 核心数据模型
 
@@ -310,9 +310,9 @@ V0.1 使用内存会话，用 JSONL 保存详细执行事件；后续按需引�
 | 阶段 | 方向 |
 |---|---|
 | V0.4 | Context 与 Memory：上下文压缩、会话持久化、Checkpoint 与任务恢复 |
-| V0.5 | Backend：FastAPI、用户鉴权、Session / Task 管理、SSE。后端接入后再规划运行指标 |
+| V0.5 | [后端服务与 Web 工作台](docs/v0.5-design.md)。Spring Boot、异步 Worker、沙箱文件交付、审批、SSE、个人用量与管理工作台。[启动与测试](docs/usage.md#v05-web-工作台) |
 | V0.6 | Research Agent：Web Search / Fetch、文档解析、报告生成 |
-| V0.7+ | MCP / Skills、本地模型接入、异步 Worker、Web UI、Personal Assistant |
+| V0.7+ | MCP / Skills、本地模型接入、Personal Assistant |
 
 ## 6. 非目标
 

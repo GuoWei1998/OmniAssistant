@@ -68,11 +68,13 @@ class AgentRuntime:
         *,
         include_global_instructions: bool = True,
         session_directory: Path | None = None,
+        run_directory: Path | None = None,
         observer: Callable[[dict], None] | None = None,
         sink_factory: Callable[[Path], EventSink] = JsonlEventSink,
         execution_factory: Callable[[Session, RunEvents], ExecutionWorkspace] | None = None,
     ):
         self.include_global_instructions = include_global_instructions
+        self.run_directory = run_directory
         self.session_directory = session_directory
         self.provider = provider
         self.registry = registry
@@ -96,7 +98,13 @@ class AgentRuntime:
         )
 
     async def run(
-        self, session: Session, task: str, config: RunConfig, *, compact_focus: str | None = None
+        self,
+        session: Session,
+        task: str,
+        config: RunConfig,
+        *,
+        compact_focus: str | None = None,
+        run_id: str | None = None,
     ) -> RunResult:
         if self._running:
             raise ValueError("This runtime already has an active run.")
@@ -109,8 +117,18 @@ class AgentRuntime:
         capabilities = self.provider.capabilities(config.model)
         if not capabilities.native_tool_calling:
             raise ValueError(f"Unsupported tool-calling model: {config.model}")
-        run_id = uuid4().hex
-        path = session.workspace / ".omniassistant" / "runs" / run_id / "events.jsonl"
+        run_id = uuid4().hex if run_id is None else run_id
+        if (
+            not run_id
+            or len(run_id) > 64
+            or not all(c.isascii() and (c.isalnum() or c in "-_") for c in run_id)
+        ):
+            raise ValueError("Invalid run ID")
+        path = (
+            (self.run_directory or session.workspace / ".omniassistant/runs")
+            / run_id
+            / "events.jsonl"
+        )
         store = SessionStore(
             self.session_directory or session.workspace / ".omniassistant/sessions"
         )
@@ -127,6 +145,7 @@ class AgentRuntime:
         events = None
         pending_batch = False
         journal = None
+        context = None
         execution = None
         export_path = None
         self._running = True
@@ -314,6 +333,10 @@ class AgentRuntime:
                 error_message,
                 export_path,
             )
+            if context is not None and session.usable:
+                result = replace(
+                    result, context_report=context.report(history, self.registry.schemas(), config)
+                )
             if events is not None:
                 try:
                     events.emit("run.finished", asdict(result))

@@ -1,0 +1,46 @@
+export type Entry = {
+  id: string;
+  name: string;
+  title: string;
+  workspace_id: string;
+  status: string;
+  context_snapshot?: {
+    total: number;
+    hard: number;
+    system: number;
+    tools: number;
+    history: number;
+    summary: number;
+    instructions: number;
+    cache_hit_rate: number | null;
+  };
+};
+export type Approval = {
+  id: string;
+  tool_name: string;
+  preview: string;
+  status: string;
+  expires_at: string;
+};
+export type Run = {
+  id: string;
+  status: string;
+  final_text: string;
+  error_message: string;
+  approvals: Approval[];
+  artifact_manifest?: { id: string; path: string }[];
+};
+export type Row = { run_id: string; seq: number; kind: string; payload: Record<string, unknown> };
+export type View = "对话" | "工作区" | "用量" | "管理";
+export const active = (s: string) => ["running", "queued", "waiting_approval"].includes(s);
+export const label: Record<string, string> = {
+  running: "执行中",
+  queued: "排队中",
+  waiting_approval: "等待审批",
+  completed: "已完成",
+  interrupted: "已中断",
+  failed: "失败",
+  limited: "达到限制",
+  cancelled: "已取消",
+};
+export type Act = (fn: () => Promise<void>) => void;

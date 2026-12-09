@@ -105,6 +105,7 @@ class ToolExecutor:
                     arguments,
                     context.environment if context.execution else str(context.workspace),
                     prepared.preview,
+                    context.step_id,
                 )
                 self.events.emit("approval.requested", asdict(request), context.step_id)
                 approved = await self.approval.approve(request)

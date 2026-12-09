@@ -1,0 +1,343 @@
+"""Opt-in v0.5 integration against an isolated backend, PostgreSQL, Redis and RabbitMQ.
+
+Start the backend with a fresh test database, set OMNI_TEST_BACKEND and the worker
+environment, then run this file. DeepSeek and Agent-env are local HTTP fixtures.
+"""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from uuid import uuid4
+
+import httpx
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    not os.getenv("OMNI_TEST_BACKEND"), reason="Requires isolated v0.5 service stack"
+)
+
+
+def test_web_task_approval_export_and_replay(tmp_path):
+    files = {}
+    writes = []
+    hold = threading.Event()
+    reached = threading.Event()
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def respond(self, status, body=b""):
+            if isinstance(body, dict):
+                body = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except BrokenPipeError:
+                pass
+
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            if self.path.endswith("/chat/completions"):
+                msgs = data["messages"]
+                calls = sum(m["role"] == "tool" for m in msgs)
+                if "请合并此前摘要和对话" in msgs[-1].get("content", ""):
+                    from omniassistant.context.compaction import HEADINGS
+
+                    self.respond(
+                        200,
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "\n".join("## " + h + "\n无" for h in HEADINGS),
+                                    },
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                        },
+                    )
+                    return
+                if calls == 2 and hold.is_set():
+                    reached.set()
+                    while hold.is_set():
+                        time.sleep(0.05)
+                # Use separate calls to verify the real full-file hash and approval.
+                msg = {"role": "assistant", "content": "Fixed the fixture"}
+                if calls < 2:
+                    args = {"path": "sample.txt"}
+                    name = "read_file"
+                    if calls:
+                        name = "write_file"
+                        args.update(
+                            content="fixed", expected_hash=hashlib.sha256(b"original").hexdigest()
+                        )
+                    msg.update(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": name,
+                                "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(args)},
+                            }
+                        ],
+                    )
+                self.respond(
+                    200,
+                    {
+                        "choices": [
+                            {"message": msg, "finish_reason": "tool_calls" if calls < 2 else "stop"}
+                        ],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+                    },
+                )
+            elif self.path == "/v1/sandboxes":
+                self.respond(201, {"id": "1" * 32, "status": "ready"})
+            elif self.path.endswith("/route"):
+                self.respond(200, {"base_url": endpoint, "token": "worker"})
+            else:
+                self.respond(404)
+
+        def do_PUT(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            files[self.path] = data
+            writes.append(data)
+            self.respond(204)
+
+        def do_GET(self):
+            self.respond(200, files[self.path]) if self.path in files else self.respond(404)
+
+        def do_DELETE(self):
+            self.respond(204)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    endpoint = f"http://127.0.0.1:{server.server_port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {
+        **os.environ,
+        "BACKEND_URL": os.environ["OMNI_TEST_BACKEND"],
+        "OMNIASSISTANT_BASE_URL": endpoint,
+        "OMNIASSISTANT_API_KEY": "fixture",
+        "OMNIASSISTANT_AGENT_ENV_URL": endpoint,
+        "JOURNAL_DIR": str(tmp_path / "private"),
+        "APPROVAL_TIMEOUT_SECONDS": "12",
+    }
+    log = (tmp_path / "worker.log").open("w")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "omniassistant.worker.main"], env=env, stdout=log, stderr=log
+    )
+    try:
+        with httpx.Client(
+            base_url=env["BACKEND_URL"] + "/api/v1", timeout=10, trust_env=False
+        ) as c:
+
+            def account():
+                auth = {"username": "tester-" + uuid4().hex, "password": "test-fixture-only"}
+                c.post("/auth/register", json=auth).raise_for_status()
+                return {
+                    "Authorization": "Bearer "
+                    + c.post("/auth/login", json=auth).json()["data"]["access_token"]
+                }
+
+            a, b = account(), account()
+
+            def post(path, body, **kwargs):
+                r = c.post(path, json=body, headers=a, **kwargs)
+                r.raise_for_status()
+                return r.json()["data"]
+
+            w = post("/workspaces", {"name": "suite"})["id"]
+            snap = c.post(
+                f"/workspaces/{w}/snapshots",
+                headers=a,
+                data={"paths": '["sample.txt"]'},
+                files={"files": ("sample.txt", b"original")},
+            )
+            snap.raise_for_status()
+            sid = post("/sessions", {"workspace_id": w})["id"]
+            url = f"/sessions/{sid}/runs"
+            payload = {
+                "task": "fix sample",
+                "snapshot_id": snap.json()["data"]["id"],
+                "export_paths": ["sample.txt"],
+            }
+            h = {**a, "Idempotency-Key": uuid4().hex}
+            r = c.post(url, headers=h, json=payload)
+            r.raise_for_status()
+            rid = r.json()["data"]["run_id"]
+            assert c.post(url, headers=h, json=payload).json()["data"]["run_id"] == rid
+            assert (
+                c.post(url, headers={**a, "Idempotency-Key": uuid4().hex}, json=payload).status_code
+                == 409
+            )
+            path = f"/runs/{rid}"
+
+            def wait_for(predicate):
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline:
+                    result = c.get(path, headers=a).json()["data"]
+                    if predicate(result):
+                        return result
+                    if result.get("status") in {"interrupted", "failed"}:
+                        pytest.fail(str(result))
+                    time.sleep(0.2)
+                pytest.fail(f"Run did not advance: {result}; worker log {log.name}")
+
+            waiting = wait_for(lambda d: d.get("status") == "waiting_approval")
+            approval = path + "/approvals/" + waiting["approvals"][0]["id"]
+            assert c.post(approval, headers=b, json={"approved": True}).status_code == 404
+            assert post(approval, {"approved": True})["status"] == "approved"
+            detail = wait_for(lambda d: d.get("status") == "completed")
+            assert detail["input_tokens"] == 300
+            artifact = path + "/artifacts/" + detail["artifact_manifest"][0]["id"]
+            assert c.get(artifact, headers=a).content == b"fixed"
+            assert c.get(artifact, headers=b).status_code == 404
+            assert writes.count(b"fixed") == 1
+            frames = c.get(path + "/events", headers={**a, "Last-Event-ID": "1"}).text
+            events = [
+                json.loads(line[5:]) for line in frames.splitlines() if line.startswith("data:")
+            ]
+            assert events[-1]["type"] == "run.finished"
+            assert [e["seq"] for e in events] == list(range(2, events[-1]["seq"] + 1))
+            assert "model.requested" not in frames
+            assert c.get("/admin/overview", headers=a).status_code == 403
+            from redis import Redis
+
+            cache = Redis.from_url(env["REDIS_URL"])
+            cache.delete("run:events:" + rid)
+            restored = c.get(path + "/events", headers={**a, "Last-Event-ID": "1"})
+            restored.raise_for_status()
+            assert [
+                json.loads(line[5:])
+                for line in restored.text.splitlines()
+                if line.startswith("data:")
+            ] == events
+            assert post(approval, {"approved": True})["status"] == "approved"
+            assert c.post(approval, headers=a, json={"approved": False}).status_code == 409
+
+            if os.getenv("ADMIN_PASSWORD"):
+                admin = c.post(
+                    "/auth/login",
+                    json={"username": env["ADMIN_USERNAME"], "password": env["ADMIN_PASSWORD"]},
+                )
+                admin.raise_for_status()
+                ah = {"Authorization": "Bearer " + admin.json()["data"]["access_token"]}
+                overview = c.get("/admin/overview", headers=ah)
+                overview.raise_for_status()
+                assert overview.json()["data"]["online_workers"] >= 1
+                user = c.get("/auth/me", headers=a).json()["data"]
+                quota_url = "/admin/users/" + user["id"]
+                c.patch(quota_url, headers=ah, json={"daily_token_limit": 1}).raise_for_status()
+                assert (
+                    c.post(
+                        url, headers={**a, "Idempotency-Key": uuid4().hex}, json=payload
+                    ).status_code
+                    == 429
+                )
+                c.patch(quota_url, headers=ah, json={"daily_token_limit": None}).raise_for_status()
+
+            compact = c.post(
+                f"/sessions/{sid}/compact",
+                headers={**a, "Idempotency-Key": uuid4().hex},
+                json={"focus": "tests", "snapshot_id": snap.json()["data"]["id"]},
+            )
+            compact.raise_for_status()
+            path = "/runs/" + compact.json()["data"]["run_id"]
+            compressed = wait_for(lambda d: d.get("status") == "completed")
+            assert compressed["steps"] == 0
+            history = c.get("/sessions/" + sid, headers=a).json()["data"]
+            assert history["session"]["context_snapshot"]["summary"] > 0
+            assert any(
+                m["kind"] == "user.message" and m["payload"]["text"] == "fix sample"
+                for m in history["messages"]
+            )
+
+            # A duplicate delivery after completion can only replay the receipt.
+            import asyncio
+
+            import aio_pika
+
+            async def redeliver():
+                async with await aio_pika.connect(env["AMQP_URL"]) as broker:
+                    channel = await broker.channel()
+                    await channel.default_exchange.publish(
+                        aio_pika.Message(json.dumps({"run_id": rid}).encode()), "agent.run.dispatch"
+                    )
+
+            asyncio.run(redeliver())
+
+            def new_run():
+                fresh = post("/sessions", {"workspace_id": w})["id"]
+                result = c.post(
+                    f"/sessions/{fresh}/runs",
+                    headers={**a, "Idempotency-Key": uuid4().hex},
+                    json=payload,
+                )
+                result.raise_for_status()
+                return "/runs/" + result.json()["data"]["run_id"]
+
+            path = new_run()
+            waiting = wait_for(lambda d: d.get("status") == "waiting_approval")
+            expired = wait_for(lambda d: d.get("status") == "completed")
+            assert expired["approvals"][0]["status"] == "timeout"
+            assert writes.count(b"fixed") == 1
+
+            path = new_run()
+            waiting = wait_for(lambda d: d.get("status") == "waiting_approval")
+            c.post(path + "/cancel", headers=a).raise_for_status()
+            cancelled = wait_for(lambda d: d.get("status") == "cancelled")
+            assert cancelled["approvals"][0]["status"] == "cancelled"
+            assert writes.count(b"fixed") == 1
+            previous_usage = c.get("/usage/summary", headers=a).json()["data"][0]["input_tokens"]
+
+            # A fresh session runs a write, then the worker dies while awaiting the
+            # model. Its replacement must settle the old Run without replaying it.
+            hold.set()
+            second = post("/sessions", {"workspace_id": w})["id"]
+            create = c.post(
+                f"/sessions/{second}/runs",
+                headers={**a, "Idempotency-Key": uuid4().hex},
+                json=payload,
+            )
+            create.raise_for_status()
+            second_run = create.json()["data"]["run_id"]
+            path = "/runs/" + second_run
+            waiting = wait_for(lambda d: d.get("status") == "waiting_approval")
+            post(path + "/approvals/" + waiting["approvals"][0]["id"], {"approved": True})
+            assert reached.wait(10)
+            proc.kill()
+            proc.wait(timeout=10)
+            hold.clear()
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "omniassistant.worker.main"], env=env, stdout=log, stderr=log
+            )
+            wait_for(lambda d: d.get("status") == "interrupted")
+            assert writes.count(b"fixed") == 2
+            if os.getenv("OMNI_TEST_BROWSER"):
+                subprocess.run(
+                    ["node", "tests/workbench.mjs"],
+                    cwd="frontend",
+                    env=env,
+                    check=True,
+                    timeout=150,
+                )
+            assert (
+                c.get("/usage/summary", headers=a).json()["data"][0]["input_tokens"]
+                == previous_usage
+            )
+    finally:
+        hold.clear()
+        proc.terminate()
+        proc.wait(timeout=10)
+        server.shutdown()
+        server.server_close()
+        log.close()

@@ -1,0 +1,73 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: omni
+      POSTGRES_USER: omni
+      POSTGRES_PASSWORD: ${PGPASSWORD:?required}
+    volumes: [pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U omni]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    volumes: [redis:/data]
+  rabbit:
+    image: ${RABBIT_IMAGE:-rabbitmq:4-alpine}
+    environment:
+      RABBITMQ_DEFAULT_USER: omni
+      RABBITMQ_DEFAULT_PASS: ${MQ_PASSWORD:?required}
+    volumes: [mq:/var/lib/rabbitmq]
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  backend:
+    build: ../backend
+    depends_on:
+      postgres: {condition: service_healthy}
+      rabbit: {condition: service_healthy}
+      redis: {condition: service_started}
+    environment:
+      DATABASE_URL: jdbc:postgresql://postgres:5432/omni
+      PGPASSWORD: ${PGPASSWORD}
+      REDIS_URL: redis://redis:6379
+      AMQP_URL: amqp://omni:${MQ_PASSWORD}@rabbit:5672/
+      JWT_KEY: ${JWT_KEY:?required}
+      WORKER_TOKEN: ${WORKER_TOKEN:?required}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+    volumes: [snapshots:/data/snapshots, artifacts:/data/artifacts:ro]
+    restart: on-failure
+  worker:
+    build: {context: .., dockerfile: deploy/worker.Dockerfile}
+    depends_on:
+      rabbit: {condition: service_healthy}
+      backend: {condition: service_started}
+    environment:
+      AMQP_URL: amqp://omni:${MQ_PASSWORD}@rabbit:5672/
+      BACKEND_URL: http://backend:8080
+      REDIS_URL: redis://redis:6379
+      WORKER_TOKEN: ${WORKER_TOKEN}
+      OMNIASSISTANT_API_KEY: ${OMNIASSISTANT_API_KEY:-${DEEPSEEK_API_KEY:-}}
+      OMNIASSISTANT_BASE_URL: ${OMNIASSISTANT_BASE_URL:-https://api.deepseek.com}
+      OMNIASSISTANT_AGENT_ENV_URL: ${OMNIASSISTANT_AGENT_ENV_URL:-}
+      OMNIASSISTANT_AGENT_ENV_TOKEN: ${OMNIASSISTANT_AGENT_ENV_TOKEN:-}
+      OMNIASSISTANT_THINKING: ${OMNIASSISTANT_THINKING:-false}
+    volumes: [snapshots:/data/snapshots:ro, artifacts:/data/artifacts, journal:/data/private]
+    restart: on-failure
+  frontend:
+    build: ../frontend
+    depends_on: [backend]
+    ports: ["127.0.0.1:${WEB_PORT:-8080}:80"]
+volumes:
+  pg:
+  redis:
+  mq:
+  journal:
+  snapshots:
+  artifacts:

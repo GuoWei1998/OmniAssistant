@@ -1,0 +1,280 @@
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+:root {
+  font-family: Inter, "PingFang SC", sans-serif;
+  color: #202f2b;
+  background: #f7f8f4;
+}
+* {
+  box-sizing: border-box;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+button {
+  border: 0;
+  border-radius: 7px;
+  background: #1b5648;
+  color: white;
+  padding: 0.65rem 1rem;
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.plain,
+.secondary,
+.selected {
+  background: transparent;
+  color: inherit;
+}
+.secondary {
+  border: 1px solid #b7c5bf;
+}
+.selected {
+  background: #dfeae3;
+  color: #174b3d;
+}
+.shell {
+  display: grid;
+  grid-template-columns: 245px minmax(0, 1fr);
+  min-height: 100vh;
+}
+aside {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding: 24px 16px;
+  background: #edf1ea;
+  border-right: 1px solid #d8dfd7;
+}
+.brand {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.8px;
+}
+.brand span {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: #195445;
+  color: white;
+}
+nav,
+.sessions {
+  display: grid;
+  gap: 4px;
+  margin: 28px 0;
+}
+nav button,
+.sessions button {
+  text-align: left;
+}
+.sessions {
+  margin: 6px 0;
+  overflow: auto;
+}
+.sidehead,
+header,
+footer,
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sidehead,
+footer,
+header {
+  justify-content: space-between;
+}
+footer {
+  margin-top: auto;
+}
+main {
+  padding: 34px clamp(20px, 5vw, 76px);
+}
+section {
+  max-width: 980px;
+  margin: auto;
+}
+h1 {
+  font-size: 30px;
+  letter-spacing: -1px;
+  margin: 8px 0 26px;
+}
+h2 {
+  font-size: 19px;
+}
+.panel,
+.composer,
+.message,
+.approval {
+  padding: 20px;
+  background: white;
+  border: 1px solid #dce3db;
+  border-radius: 12px;
+  margin: 16px 0;
+}
+label {
+  display: grid;
+  gap: 7px;
+  margin: 14px 0;
+  color: #40564d;
+}
+input,
+select,
+textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid #c8d2cb;
+  background: white;
+  color: inherit;
+  border-radius: 6px;
+}
+textarea {
+  resize: vertical;
+  min-height: 64px;
+}
+.composer {
+  position: sticky;
+  bottom: 10px;
+  box-shadow: 0 6px 24px #183e3010;
+}
+.composer > textarea {
+  border: 0;
+}
+.row {
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.row input {
+  flex: 1;
+}
+.status,
+small,
+.muted {
+  color: #5a7065;
+  font-size: 13px;
+}
+.status {
+  background: #e2ece5;
+  border-radius: 20px;
+  padding: 6px 12px;
+}
+.chat {
+  min-height: 85vh;
+  display: flex;
+  flex-direction: column;
+}
+.timeline {
+  flex: 1;
+}
+.event {
+  margin: 10px 2px;
+  font-size: 14px;
+}
+pre,
+.message p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+summary {
+  cursor: pointer;
+}
+.approval {
+  background: #fff8e9;
+}
+.empty {
+  padding: 32px;
+  color: #63776c;
+}
+.table {
+  overflow: auto;
+}
+table {
+  border-collapse: collapse;
+  margin: 20px 0;
+}
+td,
+th {
+  padding: 9px;
+  border-bottom: 1px solid #c8d2cb;
+  text-align: left;
+}
+.login {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+}
+.login form {
+  width: min(100%, 380px);
+}
+.login .brand {
+  margin-bottom: 46px;
+}
+[role="alert"] {
+  color: #9c322e;
+}
+.sessions button {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 680px) {
+  .shell {
+    display: block;
+  }
+  aside {
+    position: static;
+    height: auto;
+    padding: 12px;
+  }
+  .sessions,
+  nav {
+    display: flex;
+    overflow: auto;
+    margin: 8px 0;
+  }
+  .sidehead,
+  aside footer {
+    font-size: 12px;
+  }
+  .shell main {
+    padding: 18px;
+  }
+  .composer {
+    bottom: 0;
+  }
+}
+.context {
+  color: #52685d;
+  font-size: 13px;
+}
+.context progress {
+  width: 100%;
+  accent-color: #1b5648;
+}
+.timeline pre,
+.message pre {
+  max-height: 24rem;
+  overflow: auto;
+  padding: 0.8rem;
+  background: #f2f5f1;
+  border-radius: 6px;
+}
+.message code {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 0.92em;
+}
