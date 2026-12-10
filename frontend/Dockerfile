@@ -8,3 +8,5 @@ RUN npm run build
 FROM nginx:alpine
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/dist/ /usr/share/nginx/html/
+# Build hosts can mask created file modes; nginx workers need world-readable assets.
+RUN chmod -R a+rX /usr/share/nginx/html
