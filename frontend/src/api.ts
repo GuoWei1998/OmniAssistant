@@ -19,10 +19,11 @@ export function persist(value: Tokens | null) {
 export async function request(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
   const headers = new Headers(init.headers),
     auth = tokens();
-  if (auth) headers.set("Authorization", "Bearer " + auth.access_token);
+  const publicAuth = path === "/auth/login" || path === "/auth/register" || path === "/auth/refresh";
+  if (auth && !publicAuth) headers.set("Authorization", "Bearer " + auth.access_token);
   if (typeof init.body === "string") headers.set("Content-Type", "application/json");
   const response = await fetch("/api/v1" + path, { ...init, headers });
-  if (response.status === 401 && retry && auth && !path.startsWith("/auth/login")) {
+  if (response.status === 401 && retry && auth && !publicAuth) {
     renewal ??= fetch("/api/v1/auth/refresh", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -44,6 +45,8 @@ export async function request(path: string, init: RequestInit = {}, retry = true
   }
   if (!response.ok) {
     const detail = await response.json().catch(() => ({}));
+    if (path === "/auth/login" && response.status === 401)
+      throw Error("用户名或密码不正确，或账号不可用。请核对用户名的大小写及首尾空格。");
     throw Error(detail.message || `请求失败 (${response.status})`);
   }
   return response;

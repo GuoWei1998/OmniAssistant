@@ -42,9 +42,17 @@ try {
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.goto(url);
   await page.getByRole("button", { name: "创建账号" }).click();
-  await page.getByLabel("用户名").fill("ui-" + randomUUID());
+  const username = "ui-" + randomUUID();
+  await page.getByLabel("用户名").fill(username);
   await page.getByLabel("密码", { exact: true }).fill("fixture-password-only");
   await page.getByRole("button", { name: "注册并登录" }).click();
+  await page.getByRole("button", {name:"退出", exact:true}).click();
+  await page.getByLabel("用户名").fill(username);
+  await page.getByLabel("密码", {exact:true}).fill("incorrect-password");
+  await page.getByRole("button", {name:"登录", exact:true}).click();
+  await page.getByRole("alert").filter({hasText:"用户名或密码不正确"}).waitFor();
+  await page.getByLabel("密码", {exact:true}).fill("fixture-password-only");
+  await page.getByRole("button", {name:"登录", exact:true}).click();
   const task = page.getByRole("textbox", { name: "任务", exact: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", {name: "会话菜单"}).click();

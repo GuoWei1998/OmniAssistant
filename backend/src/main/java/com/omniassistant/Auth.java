@@ -71,7 +71,7 @@ class Auth {
         if (
             users.isEmpty() ||
             !passwords.matches(Db.text(b, "password", 72), (String) users.getFirst().get("password_hash"))
-        ) throw unauthorized();
+        ) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "用户名或密码不正确，或账号不可用");
         return tokens(
             (String) users.getFirst().get("id"),
             ((Number) users.getFirst().get("token_version")).longValue()

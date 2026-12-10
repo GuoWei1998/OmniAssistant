@@ -12,10 +12,13 @@ export default function Login() {
     error("");
     setBusy(true);
     try {
-      if (register) await api("/auth/register", send("POST", b));
+      if (register) {
+        await api("/auth/register", send("POST", b));
+        setRegister(false);
+      }
       persist(await api("/auth/login", send("POST", b)));
     } catch (e) {
-      error(String(e));
+      error(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
