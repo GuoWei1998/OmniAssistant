@@ -47,6 +47,23 @@ class WorkApi {
         return Map.of("id", id);
     }
 
+    @Transactional
+    @PostMapping("/sessions/start")
+    public Object start(Principal p, @RequestHeader("Idempotency-Key") String key, @RequestBody JsonNode b) {
+        String workspace = Db.text(b, "workspace_id", 36);
+        String task = Db.text(b, "task", 64000).strip();
+        String model = Db.text(b, "model_id", 64);
+        String id = UUID.nameUUIDFromBytes((p.getName() + "/" + key)
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        db.one("select id from workspaces where id=? and user_id=? and not archived for share", workspace, p.getName());
+        db.one("select model_id from model_configs where model_id=? and enabled", model);
+        String title = task.substring(0, task.offsetByCodePoints(0, Math.min(40, task.codePointCount(0, task.length()))));
+        db.sql.update("insert into sessions(id,user_id,workspace_id,title,model_id) values(?,?,?,?,?) on conflict(id) do nothing",
+            id, p.getName(), workspace, title, model);
+        db.one("select id from sessions where id=? and user_id=? and workspace_id=? and model_id=?", id, p.getName(), workspace, model);
+        return Map.of("session_id", id, "run", runs.submit(p.getName(), id, "task", key, b));
+    }
+
     @GetMapping("/models")
     Object models() {
         return catalog.selectList(
@@ -75,7 +92,10 @@ class WorkApi {
 
     @GetMapping("/sessions/{id}")
     Object details(Principal p, @PathVariable String id, @RequestParam(defaultValue = "0") int offset) {
-        var s = db.one("select * from sessions where id=? and user_id=?", id, p.getName());
+        var s = db.one("""
+            select s.*, ws.manifest as current_files from sessions s
+            left join workspace_snapshots ws on ws.id=s.current_snapshot_id where s.id=? and s.user_id=?
+            """, id, p.getName());
         return Map.of(
             "session",
             s,
@@ -135,7 +155,7 @@ class WorkApi {
     Object history(Principal p, @PathVariable String id) {
         db.one("select id from sessions where id=? and user_id=?", id, p.getName());
         return db.rows(
-            "select id,status,kind,created_at from runs where session_id=? order by created_at desc",
+            "select id,status,kind,created_at,artifact_manifest from runs where session_id=? order by created_at desc",
             id
         );
     }

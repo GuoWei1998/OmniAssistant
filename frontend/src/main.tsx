@@ -19,6 +19,10 @@ function App() {
     [id, select] = useState(""),
     [creating, create] = useState(false);
   const [models, setModels] = useState<{ model_id: string; display_name: string }[]>([]);
+  const [personal, setPersonal] = useState("");
+  const [workspace, setWorkspace] = useState("");
+  const [model, setModel] = useState("");
+  const [sidebar, setSidebar] = useState(false);
   const act: Act = (fn) => {
     error("");
     fn().catch((e) => error(String(e)));
@@ -38,9 +42,11 @@ function App() {
     act(async () => {
       const route = location.pathname;
       const u = await api<typeof user>("/auth/me");
+      const home = await api<Entry>("/workspaces/default", send("POST", {}));
+      setPersonal(home.id);
       const s = await refresh();
       const requested = route.split("/")[2];
-      select(s.find((row) => row.id === requested)?.id || s[0]?.id || "");
+      select(s.find((row) => row.id === requested)?.id || "");
       nav(
         route === "/workspaces"
           ? "工作区"
@@ -81,7 +87,7 @@ function App() {
     );
   const current = sessions.find((s) => s.id === id);
   const button = (name: View) => (
-    <button key={name} className={view === name ? "selected" : "plain"} onClick={() => nav(name)}>
+    <button key={name} className={view === name ? "selected" : "plain"} onClick={() => { nav(name); setSidebar(false); }}>
       {name}
     </button>
   );
@@ -97,59 +103,29 @@ function App() {
       />
     );
   else if (view !== "对话") content = <Reports key={view} admin={view === "管理"} act={act} />;
-  else if (creating || !current)
-    content = (
-      <section>
-        <h1>新建会话</h1>
-        {spaces.length ? (
-          <form
-            className="panel"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const b = Object.fromEntries(new FormData(e.currentTarget));
-              act(async () => {
-                const s = await api<Entry>("/sessions", send("POST", b));
-                await refresh();
-                select(s.id);
-                create(false);
-              });
-            }}
-          >
-            <label>
-              会话名称
-              <input name="title" required maxLength={200} defaultValue="新会话" />
-            </label>
-            <label>
-              工作区
-              <select name="workspace_id">
-                {spaces.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              模型
-              <select name="model_id">
-                {models.map((m) => (
-                  <option key={m.model_id} value={m.model_id}>
-                    {m.display_name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button>创建会话</button>
-          </form>
-        ) : (
-          <button onClick={() => nav("工作区")}>创建第一个工作区</button>
-        )}
-      </section>
-    );
-  else content = <WorkspaceChat key={id} session={current} act={act} />;
+  else {
+    const fresh = creating || !current;
+    const room = fresh ? {
+      id: "", title: "新对话", workspace_id: workspace || personal,
+      name: "", status: "ACTIVE",
+    } : current;
+    content = <WorkspaceChat key={room.id || room.workspace_id} session={room} act={act}
+      username={user.username} model={model || models[0]?.model_id || ""}
+      onStarted={async (sid) => { await refresh(); select(sid); create(false); }}
+      settings={fresh && <details className="context">
+        <summary>工作区与模型</summary>
+        <label>工作区<select value={room.workspace_id} onChange={e => setWorkspace(e.target.value)}>
+          {spaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+        </select></label>
+        <label>模型<select value={model || models[0]?.model_id} onChange={e => setModel(e.target.value)}>
+          {models.map(m => <option key={m.model_id} value={m.model_id}>{m.display_name}</option>)}
+        </select></label>
+      </details>} />;
+  }
   return (
     <div className="shell">
-      <aside>
+      <button className="mobile-nav" aria-expanded={sidebar} onClick={() => setSidebar(!sidebar)}>会话菜单</button>
+      <aside className={sidebar ? "expanded" : ""}>
         <Brand />
         <nav>
           {(["对话", "工作区", "用量"] as View[]).map(button)}
@@ -161,11 +137,12 @@ function App() {
             className="plain"
             aria-label="新建会话"
             onClick={() => {
+              setSidebar(false);
               create(true);
               nav("对话");
             }}
           >
-            ＋
+            ＋ 新对话
           </button>
         </div>
         <div className="sessions">
@@ -174,6 +151,7 @@ function App() {
               className={id === s.id && !creating ? "selected" : "plain"}
               key={s.id}
               onClick={() => {
+                setSidebar(false);
                 select(s.id);
                 create(false);
                 nav("对话");

@@ -47,7 +47,8 @@ def test_web_task_approval_export_and_replay(tmp_path):
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             if self.path.endswith("/chat/completions"):
                 msgs = data["messages"]
-                calls = sum(m["role"] == "tool" for m in msgs)
+                turn = max(i for i, m in enumerate(msgs) if m["role"] == "user")
+                calls = sum(m["role"] == "tool" for m in msgs[turn:])
                 if "请合并此前摘要和对话" in msgs[-1].get("content", ""):
                     from omniassistant.context.compaction import HEADINGS
 
@@ -67,13 +68,65 @@ def test_web_task_approval_export_and_replay(tmp_path):
                         },
                     )
                     return
+                if msgs[-1].get("content") == "Reply hello":
+                    self.respond(
+                        200,
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "Hello from the fixture",
+                                    },
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                        },
+                    )
+                    return
+                if msgs[-1].get("content") == "Revise by command":
+                    self.respond(
+                        200,
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [
+                                            {
+                                                "id": "command-edit",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "execute_command",
+                                                    "arguments": json.dumps(
+                                                        {
+                                                            "argv": [
+                                                                "fixture-append",
+                                                                "sample.txt",
+                                                            ],
+                                                            "cwd": ".",
+                                                        }
+                                                    ),
+                                                },
+                                            }
+                                        ],
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+                        },
+                    )
+                    return
                 if calls == 2 and hold.is_set():
                     reached.set()
                     while hold.is_set():
                         time.sleep(0.05)
                 # Use separate calls to verify the real full-file hash and approval.
                 msg = {"role": "assistant", "content": "Fixed the fixture"}
-                if calls < 2:
+                if calls < 2 and msgs[turn].get("content") != "Revise by command":
                     args = {"path": "sample.txt"}
                     name = "read_file"
                     if calls:
@@ -95,12 +148,21 @@ def test_web_task_approval_export_and_replay(tmp_path):
                     200,
                     {
                         "choices": [
-                            {"message": msg, "finish_reason": "tool_calls" if calls < 2 else "stop"}
+                            {
+                                "message": msg,
+                                "finish_reason": "tool_calls" if "tool_calls" in msg else "stop",
+                            }
                         ],
                         "usage": {"prompt_tokens": 100, "completion_tokens": 10},
                     },
                 )
+            elif self.path == "/execs":
+                assert data["argv"] == ["fixture-append", "sample.txt"]
+                assert files["/files/more.txt"] == b"more"
+                files["/files/sample.txt"] += b" again"
+                self.respond(201, {"id": "2" * 32})
             elif self.path == "/v1/sandboxes":
+                files.clear()
                 self.respond(201, {"id": "1" * 32, "status": "ready"})
             elif self.path.endswith("/route"):
                 self.respond(200, {"base_url": endpoint, "token": "worker"})
@@ -114,6 +176,9 @@ def test_web_task_approval_export_and_replay(tmp_path):
             self.respond(204)
 
         def do_GET(self):
+            if self.path.startswith("/execs/"):
+                self.respond(200, b'{"seq":1,"kind":"exit","exit_code":0}\n')
+                return
             self.respond(200, files[self.path]) if self.path in files else self.respond(404)
 
         def do_DELETE(self):
@@ -254,6 +319,9 @@ def test_web_task_approval_export_and_replay(tmp_path):
             path = "/runs/" + compact.json()["data"]["run_id"]
             compressed = wait_for(lambda d: d.get("status") == "completed")
             assert compressed["steps"] == 0
+            past_runs = c.get(f"/sessions/{sid}/runs", headers=a).json()["data"]
+            original_run = next(item for item in past_runs if item["id"] == rid)
+            assert [item["path"] for item in original_run["artifact_manifest"]] == ["sample.txt"]
             history = c.get("/sessions/" + sid, headers=a).json()["data"]
             assert history["session"]["context_snapshot"]["summary"] > 0
             assert any(
@@ -334,6 +402,28 @@ def test_web_task_approval_export_and_replay(tmp_path):
                 c.get("/usage/summary", headers=a).json()["data"][0]["input_tokens"]
                 == previous_usage
             )
+
+            # A new attachment overrides the current input for this run. A denial
+            # or cancellation must not publish that tentative input as the next version.
+            def current_version():
+                return c.get("/sessions/" + sid, headers=a).json()["data"]["session"][
+                    "current_snapshot_id"
+                ]
+
+            baseline = current_version()
+            for action in ("deny", "cancel"):
+                result = c.post(url, headers={**a, "Idempotency-Key": uuid4().hex}, json=payload)
+                result.raise_for_status()
+                path = "/runs/" + result.json()["data"]["run_id"]
+                waiting = wait_for(lambda d: d["status"] == "waiting_approval")
+                assert "-original" in waiting["approvals"][0]["preview"]
+                if action == "deny":
+                    post(path + "/approvals/" + waiting["approvals"][0]["id"], {"approved": False})
+                    wait_for(lambda d: d["status"] == "completed")
+                else:
+                    c.post(path + "/cancel", headers=a).raise_for_status()
+                    wait_for(lambda d: d["status"] == "cancelled")
+                assert current_version() == baseline
     finally:
         hold.clear()
         proc.terminate()

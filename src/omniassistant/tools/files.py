@@ -131,7 +131,8 @@ class WriteFile(Tool):
             path, _, old = self._check(arguments, context)
             target, exists = str(path), path.exists()
         diff = "".join(
-            difflib.unified_diff(
+            line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+            for line in difflib.unified_diff(
                 old.splitlines(keepends=True),
                 arguments["content"].splitlines(keepends=True),
                 fromfile=arguments["path"],

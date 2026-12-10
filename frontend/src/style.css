@@ -278,3 +278,26 @@ th {
   font-family: "IBM Plex Mono", ui-monospace, monospace;
   font-size: 0.92em;
 }
+.export-files {
+  max-height: 10rem;
+  overflow: auto;
+}
+.export-files label {
+  display: flex;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.export-files input {
+  width: auto;
+}
+.mobile-nav { display: none; }
+.attachment { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-bottom: .5rem; }
+.attachment span { overflow-wrap: anywhere; }
+.composer > textarea { resize: none; overflow-y: auto; }
+@media (max-width: 680px) {
+  .mobile-nav { display: block; margin: 8px 16px; }
+  .shell aside:not(.expanded) { display: none; }
+}
+.approval-preview { overflow: auto; max-height: 22rem; }
+.approval-preview .added { background: #def4e5; color: #134a2c; }
+.approval-preview .removed { background: #ffe5e0; color: #772a21; }

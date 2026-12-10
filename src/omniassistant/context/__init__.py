@@ -46,9 +46,9 @@ class ContextManager:
         else:
             prompt += (
                 "\nTools use the sandbox workspace. Use relative paths and worker executables. "
-                "The workspace starts with explicitly uploaded files for this Run. "
+                "The workspace starts with the input files selected for this Run. "
                 "Verify file contents before relying on previous turns. "
-                "Sandbox changes are temporary. Only explicitly selected files can be exported.\n"
+                "Sandbox changes are temporary. The client manages file exports.\n"
             )
         return prompt
 

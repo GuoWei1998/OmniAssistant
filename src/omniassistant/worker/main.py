@@ -151,6 +151,7 @@ class Job:
                 events,
                 uploads,
                 transfer_paths(claim["exports"]),
+                input_hashes={f["path"]: f["sha256"] for f in claim["manifest"]},
                 manager_token=settings.agent_env_token,
             )
             return self.sandbox
@@ -192,7 +193,10 @@ class Job:
                 destination = self.worker.artifacts / self.run
                 temp = self.worker.artifacts / (self.run + ".partial")
                 shutil.copytree(result.export_path, temp)
-                for name in claim["exports"]:
+                for file in sorted(temp.rglob("*")):
+                    if not file.is_file():
+                        continue
+                    name = file.relative_to(temp).as_posix()
                     artifacts.append(
                         {"path": name, "id": hashlib.sha256(name.encode()).hexdigest()}
                     )
@@ -207,6 +211,7 @@ class Job:
                 "final_text": result.final_text,
                 "error": result.error,
                 "artifacts": artifacts,
+                "removed_paths": self.sandbox.removed_paths if self.sandbox else [],
                 "context_report": result.context_report,
             }
         finally:

@@ -11,13 +11,15 @@ import org.springframework.transaction.annotation.Transactional;
 class Runs {
 
     final Db db;
+    final FileVersions versions;
     final Realtime realtime;
 
     @org.springframework.beans.factory.annotation.Value("${omni.lease-seconds:60}")
     int leaseSeconds;
 
-    Runs(Db db, Realtime realtime) {
+    Runs(Db db, Realtime realtime, FileVersions versions) {
         this.db = db;
+        this.versions = versions;
         this.realtime = realtime;
     }
 
@@ -98,11 +100,7 @@ class Runs {
                 )
                 .isEmpty()
         ) throw Db.conflict("Session unavailable");
-        if (kind.equals("task") || !snapshot.isEmpty()) db.one(
-            "select id from workspace_snapshots where workspace_id=? and id=?",
-            s.get("workspace_id"),
-            snapshot
-        );
+        snapshot = versions.input((String)s.get("workspace_id"), Objects.toString(s.get("current_snapshot_id"), ""), snapshot);
         var config = db.one("select * from model_configs where model_id=? and enabled", s.get("model_id"));
         var quota = db.one(
             """
@@ -232,10 +230,12 @@ class Runs {
     }
 
     void closeApprovals(String id) {
-        db.sql.update(
-            "update tool_approvals set status='cancelled',decided_at=now() where run_id=? and status='pending'",
-            id
+        var cancelled = db.rows(
+            "update tool_approvals set status='cancelled',decided_at=now() where run_id=? and status='pending' returning id", id
         );
+        for (var row : cancelled) {
+            event(id, "decision:" + row.get("id"), "approval.resolved", Map.of("approval_id", row.get("id"), "status", "cancelled"));
+        }
     }
 
     @Transactional
@@ -328,6 +328,19 @@ class Runs {
             !Set.of("completed", "failed", "limited", "interrupted", "cancelled").contains(status)
         ) throw Db.bad("Unknown result");
         if (r.get("cancel_requested_at") != null && !status.equals("interrupted")) status = "cancelled";
+        String errorMessage = receipt.path("error").asText("");
+        if (status.equals("completed") && r.get("kind").equals("task") && db.rows(
+            "select id from tool_approvals where run_id=? and status <> 'approved' limit 1", run).isEmpty()) {
+            var session = db.one("select workspace_id from sessions where id=? for update", r.get("session_id"));
+            try {
+                String version = versions.result((String)session.get("workspace_id"), Objects.toString(r.get("snapshot_id"), ""), run, receipt);
+                db.sql.update("update sessions set current_snapshot_id=nullif(?,'') where id=?", version, r.get("session_id"));
+                db.sql.update("update runs set result_snapshot_id=nullif(?,'') where id=?", version, run);
+            } catch (org.springframework.web.server.ResponseStatusException invalid) {
+                status = "failed";
+                errorMessage = invalid.getReason();
+            }
+        }
         var u = receipt.path("usage");
         db.sql.update(
             """
@@ -341,7 +354,7 @@ class Runs {
             counter(u, "output"),
             counter(u, "cache_hit"),
             receipt.path("final_text").asText(""),
-            receipt.path("error").asText(""),
+            errorMessage,
             db.encode(receipt.path("artifacts")),
             run
         );

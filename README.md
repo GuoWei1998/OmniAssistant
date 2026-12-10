@@ -8,7 +8,7 @@
 
 除了"Agent 能不能完成任务"，项目同样关注执行过程的**可靠性、安全性、可恢复性与性能**。
 
-> **当前状态：** 已实现 v0.2 沙箱执行。v0.3 在顶层 `evaluation/` 提供 SWE-bench Full 全量推理与官方评分入口。详见[评测使用指南](docs/usage.md#运行-v03-评测)。
+> **当前版本 v0.5** 已支持通过网页提交任务、审批工具和下载产物，CLI 支持本地与沙箱执行。了解现有模块和一次任务的数据流，见[当前架构](docs/architecture.md)。
 
 ## 本地开发
 
@@ -24,7 +24,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-使用方式、配置和代码结构见 [开发指南](docs/development.md)；`local` 与 `sandbox` 两种工具执行方式的选择、命令与示例见 [使用指南](docs/usage.md)；执行流程与接口约定见 [v0.1 设计](docs/v0.1-design.md)，测试结果见 [验收记录](docs/v0.1-acceptance.md)。
+CLI、Web 工作台和评测的启动及验证命令见[使用指南](docs/usage.md)。
 
 ## 目录
 

@@ -17,13 +17,15 @@ class FilesApi {
 
     final Db db;
     final Path snapshots, artifacts;
+    final FileVersions versions;
 
     FilesApi(
-        Db db,
+        Db db, FileVersions versions,
         @Value("${omni.snapshots}") Path snapshots,
         @Value("${omni.artifacts}") Path artifacts
     ) {
         this.db = db;
+        this.versions = versions;
         this.snapshots = snapshots;
         this.artifacts = artifacts;
     }
@@ -46,6 +48,15 @@ class FilesApi {
             Db.text(b, "name", 128)
         );
         return Map.of("id", id);
+    }
+
+    @PostMapping("/workspaces/default")
+    Object personal(Principal p) {
+        return db.one("""
+            insert into workspaces(id,user_id,name,is_personal) values(?,?,'个人工作区',true)
+            on conflict(user_id) where is_personal and not archived do update set is_personal=true
+            returning id,name
+            """, Db.id(), p.getName());
     }
 
     @DeleteMapping("/workspaces/{id}")
@@ -137,6 +148,13 @@ class FilesApi {
             throw e;
         }
         return Map.of("id", sid, "manifest", manifest);
+    }
+
+    @PostMapping("/workspaces/{id}/snapshots/merge")
+    @org.springframework.transaction.annotation.Transactional
+    public Object merge(Principal p, @PathVariable String id, @RequestBody List<String> sources) {
+        db.one("select id from workspaces where id=? and user_id=? and not archived", id, p.getName());
+        return versions.merge(id, sources);
     }
 
     @GetMapping("/workspaces/{id}/snapshots")

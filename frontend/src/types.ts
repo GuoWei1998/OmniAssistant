@@ -4,6 +4,7 @@ export type Entry = {
   title: string;
   workspace_id: string;
   status: string;
+  current_files?: { path: string }[];
   context_snapshot?: {
     total: number;
     hard: number;

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import math
 import re
@@ -75,6 +76,7 @@ class AgentEnvWorkspace:
         uploads: tuple[str, ...] = (),
         exports: tuple[str, ...] = (),
         *,
+        input_hashes: dict[str, str] | None = None,
         manager_token: str = "",
         client: httpx.AsyncClient | None = None,
     ):
@@ -83,6 +85,8 @@ class AgentEnvWorkspace:
         self.events = events
         self.uploads = uploads
         self.exports = exports
+        self.input_hashes = input_hashes or {}
+        self.removed_paths: list[str] = []
         self.manager_headers = {"Authorization": f"Bearer {manager_token}"} if manager_token else {}
         self.client = client or httpx.AsyncClient(timeout=10, trust_env=False)
         self.owns_client = client is None
@@ -390,7 +394,7 @@ class AgentEnvWorkspace:
             raise ExecutionError(
                 "sandbox_unavailable", "This sandbox cannot safely export results."
             )
-        if not self.exports:
+        if not self.exports and not (self.ready and self.input_hashes):
             return None
         if not self.ready:
             raise ExecutionError(
@@ -400,21 +404,33 @@ class AgentEnvWorkspace:
         try:
             transferred = 0
             async with asyncio.timeout(60):
-                for name in self.exports:
+                exported = []
+                for name in dict.fromkeys((*self.exports, *self.input_hashes)):
                     try:
                         data = await self.read(name, min(FILE_LIMIT, TRANSFER_LIMIT - transferred))
                     except ToolError as error:
                         if error.code == "file_unavailable" and not await self.exists(name):
+                            if name not in self.exports:
+                                self.removed_paths.append(name)
+                                continue
                             raise ExecutionError(
                                 "missing_deliverable", f"Export file is missing: {name}"
                             ) from error
                         raise
                     transferred += len(data)
+                    if (
+                        name not in self.exports
+                        and hashlib.sha256(data).hexdigest() == self.input_hashes[name]
+                    ):
+                        continue
+                    exported.append(name)
                     output = temporary / name
                     output.parent.mkdir(parents=True, exist_ok=True)
                     output.write_bytes(data)
+            if not exported:
+                return None
             temporary.rename(destination)
-            self.events.emit("sandbox.exported", {"files": list(self.exports)})
+            self.events.emit("sandbox.exported", {"files": exported})
             return destination
         finally:
             if temporary.exists():

@@ -1,4 +1,5 @@
 // Run with an isolated backend, Worker and model fixture (deploy/test_stack.py).
+import { readFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -44,30 +45,78 @@ try {
   await page.getByLabel("用户名").fill("ui-" + randomUUID());
   await page.getByLabel("密码", { exact: true }).fill("fixture-password-only");
   await page.getByRole("button", { name: "注册并登录" }).click();
-  await page.getByRole("button", { name: "创建第一个工作区" }).click();
-  await page.getByPlaceholder("工作区名称").fill("示例仓库");
-  await page.getByRole("button", { name: "创建工作区", exact: true }).click();
-  await page
-    .getByLabel("代码文件")
-    .setInputFiles({ name: "sample.txt", mimeType: "text/plain", buffer: Buffer.from("original") });
-  await page.getByRole("button", { name: "保存快照" }).click();
-  await page.getByText("已保存快照", { exact: false }).waitFor();
-  await page.getByRole("button", { name: "新建会话", exact: true }).click();
-  await page.getByLabel("会话名称").fill("浏览器修复测试");
-  await page.getByRole("button", { name: "创建会话", exact: true }).click();
-  await page.getByRole("textbox", { name: "任务", exact: true }).fill("Fix the sample");
-  await page.getByText("快照与导出文件", { exact: true }).click();
-  await page.getByLabel("导出相对路径，每行一个").fill("sample.txt");
-  await page.getByRole("button", { name: "提交任务" }).click();
+  const task = page.getByRole("textbox", { name: "任务", exact: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", {name: "会话菜单"}).click();
+  await page.getByRole("button", {name: "新建会话"}).click();
+  if (await page.locator("aside").isVisible()) throw Error("Mobile sidebar remained open");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await task.fill("Reply hello");
+  await task.dispatchEvent("keydown", {key: "Enter", isComposing: true});
+  await task.press("Shift+Enter");
+  if (await task.inputValue() !== "Reply hello\n") throw Error("IME or multiline input submitted");
+  await task.fill("Reply hello");
+  // Lose the first response after commit, then retry with the same request key.
+  await page.route("**/api/v1/sessions/start", async route => {
+    const result = await route.fetch();
+    if (!result.ok()) throw Error("First send failed: " + result.status());
+    await route.abort();
+  }, {times: 1});
+  await task.press("Enter");
+  await page.getByRole("alert").waitFor();
+  await page.reload();
+  if (await task.inputValue() !== "Reply hello") throw Error("Draft lost after first send failure");
+  await task.press("Enter");
+  await page.getByText("Hello from the fixture", {exact: true}).waitFor();
+  if (await page.locator(".sessions button").count() !== 1) throw Error("Duplicate first session");
+  await task.fill("Draft to restore");
+  await page.getByRole("button", {name: "新建会话"}).click();
+  await page.locator(".sessions button").first().click();
+  if (await task.inputValue() !== "Draft to restore") throw Error("Missing session draft");
+  await page.getByRole("button", {name: "新建会话"}).click();
+  await page.route("**/api/v1/workspaces/*/snapshots", route => route.fulfill({status: 503, body: "test failure"}), {times: 1});
+  await page.locator(".composer").evaluate(el => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File(["original"], "sample.txt", {type: "text/plain"}));
+    el.dispatchEvent(new DragEvent("drop", {bubbles: true, dataTransfer}));
+  });
+  await page.getByRole("button", { name: "重试" }).click();
+  await page.getByText("已上传", {exact: true}).waitFor();
+  await page.getByLabel("添加附件").setInputFiles({name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("notes")});
+  await page.getByLabel("移除 notes.txt").click();
+  await page.getByLabel("添加附件").setInputFiles({name: "more.txt", mimeType: "text/plain", buffer: Buffer.from("more")});
+  await task.fill("Fix the sample");
+  await page.getByRole("button", { name: "发送" }).click();
   await page.getByRole("button", { name: "批准一次" }).waitFor();
   await page.reload();
+  await page.locator("article.approval .added").filter({hasText: "+fixed"}).waitFor();
+  await page.locator("article.approval .removed").filter({hasText: "-original"}).waitFor();
   await page.getByRole("button", { name: "批准一次" }).click();
   await page.getByRole("button", { name: "下载 sample.txt", exact: false }).waitFor();
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "下载 sample.txt", exact: false }).click();
   if ((await download).suggestedFilename() !== "sample.txt") throw Error("Unexpected artifact");
+  await task.fill("Revise by command");
+  await task.press("Enter");
+  const approval = page.locator("article.approval");
+  await approval.getByText("工作目录：'.'", {exact: true}).waitFor();
+  await approval.getByText(/命令参数：.*fixture-append/).waitFor();
+  await approval.getByRole("button", {name:"批准一次"}).click();
+  const previews = page.getByRole("button", {name:"预览 sample.txt"});
+  await previews.nth(1).waitFor();
+  await page.reload();
+  await previews.nth(1).click();
+  await page.getByText("fixed again", {exact:true}).waitFor();
+  const downloads = page.getByRole("button", {name:"下载 sample.txt"});
+  for (const [index, expected] of ["fixed", "fixed again"].entries()) {
+    const incoming = page.waitForEvent("download");
+    await downloads.nth(index).click();
+    const file = await incoming;
+    if (await readFile(await file.path(), "utf8") !== expected) throw Error("Incorrect artifact version");
+  }
+  if (await page.getByRole("button", {name:"下载 more.txt"}).count()) throw Error("Unchanged input was exported");
   await page.getByRole("button", { name: "用量", exact: true }).click();
-  await page.getByRole("cell", { name: "300", exact: true }).waitFor();
+  await page.getByRole("cell", { name: "501", exact: true }).waitFor();
   if (errors.length) throw Error(errors.join("\n"));
   console.log("Workbench browser acceptance passed.");
 } finally {
