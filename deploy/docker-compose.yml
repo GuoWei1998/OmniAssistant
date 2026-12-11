@@ -63,7 +63,7 @@ services:
   frontend:
     build: ../frontend
     depends_on: [backend]
-    ports: ["127.0.0.1:${WEB_PORT:-8080}:80"]
+    ports: ["${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8080}:80"]
 volumes:
   pg:
   redis:
