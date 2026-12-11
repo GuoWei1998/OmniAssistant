@@ -65,3 +65,13 @@
 }
 .profile > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .shell footer button { flex: none; }
+.history-groups { flex: 1; min-height: 0; overflow: auto; }
+.history-groups .sidehead { margin: 22px 0 7px; }
+.shell .account-nav { margin: 6px 0; }
+.project-link, .create-project { width: 100%; text-align: left; font-size: 14px; overflow-wrap: anywhere; }
+.project-link span { color: var(--muted); }
+.project-form { display: flex; gap: 4px; margin: 6px; }
+.project-form button { white-space: nowrap; }
+.shell .project-threads { border-left: 1px solid var(--line); margin-left: 19px; padding-left: 5px; }
+.project-home { max-width: 780px; }
+.project-home h2, .project-files { margin-top: 32px; }

@@ -32,7 +32,7 @@ export type Run = {
   artifact_manifest?: { id: string; path: string }[];
 };
 export type Row = { run_id: string; seq: number; kind: string; payload: Record<string, unknown> };
-export type View = "对话" | "工作区" | "用量" | "管理";
+export type View = "对话" | "项目" | "用量" | "管理";
 export const active = (s: string) => ["running", "queued", "waiting_approval"].includes(s);
 export const label: Record<string, string> = {
   running: "执行中",

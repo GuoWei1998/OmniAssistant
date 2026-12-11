@@ -2,37 +2,12 @@ import { Button } from "./components/ui/button";
 import { useState } from "react";
 import { api, send } from "./api";
 import type { Entry, Act } from "./types";
-export default function Workspace({
-  spaces,
-  refresh,
-  act,
-}: {
-  spaces: Entry[];
-  refresh: () => Promise<void>;
-  act: Act;
-}) {
-  const [id, select] = useState(""),
-    [files, choose] = useState<File[]>([]),
+export default function ProjectFiles({ id, act }: { id: string; act: Act }) {
+  const [files, choose] = useState<File[]>([]),
     [paths, setPaths] = useState<string[]>([]),
     [msg, setMsg] = useState("");
   return (
-    <section>
-      <h1>工作区</h1>
-      <form
-        className="panel row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const name = String(new FormData(e.currentTarget).get("name"));
-          act(async () => {
-            const w = await api<Entry>("/workspaces", send("POST", { name }));
-            await refresh();
-            select(w.id);
-          });
-        }}
-      >
-        <input name="name" placeholder="工作区名称" required />
-        <Button>创建工作区</Button>
-      </form>
+    <details className="project-files"><summary>上传项目快照</summary>
       <form
         className="panel"
         onSubmit={(e) => {
@@ -46,18 +21,6 @@ export default function Workspace({
           });
         }}
       >
-        <h2>上传代码快照</h2>
-        <label>
-          工作区
-          <select value={id} required onChange={(e) => select(e.target.value)}>
-            <option value="">选择工作区</option>
-            {spaces.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.name}
-              </option>
-            ))}
-          </select>
-        </label>
         <label>
           代码文件
           <input
@@ -85,6 +48,6 @@ export default function Workspace({
         <Button disabled={!files.length}>保存快照</Button>
         {msg && <p role="status">{msg}</p>}
       </form>
-    </section>
+    </details>
   );
 }

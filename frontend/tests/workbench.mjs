@@ -131,6 +131,26 @@ try {
   if (await page.getByRole("button", {name:"下载 more.txt"}).count()) throw Error("Unchanged input was exported");
   await page.getByRole("button", { name: "用量", exact: true }).click();
   await page.getByRole("cell", { name: "501", exact: true }).waitFor();
+  await page.getByRole("button", {name:"新建项目"}).click();
+  await page.getByLabel("项目名称").fill("阅读笔记");
+  await page.getByRole("button", {name:"创建", exact:true}).click();
+  for (let i = 0; i < 2; i++) {
+    await page.getByRole("button", {name:"在项目中新建对话"}).click();
+    await page.reload();
+    await task.fill("Reply hello");
+    await task.press("Enter");
+    await page.getByText("Hello from the fixture", {exact:true}).waitFor();
+    await page.getByRole("button", {name:"阅读笔记", exact:true}).click();
+  }
+  await page.reload();
+  const threads = page.locator(".project-home .sessions button");
+  await threads.nth(1).waitFor();
+  if (await threads.count() !== 2) throw Error("Wrong project conversations");
+  await threads.first().click();
+  await page.getByText("Hello from the fixture", {exact:true}).waitFor();
+  await page.getByRole("button", {name:"新建会话"}).click();
+  await page.getByRole("heading", {name:"新对话",exact:true}).waitFor();
+  if (await page.locator(".project-threads").count()) throw Error("Ordinary chat retained project");
   if (errors.length) throw Error(errors.join("\n"));
   console.log("Workbench browser acceptance passed.");
 } finally {
