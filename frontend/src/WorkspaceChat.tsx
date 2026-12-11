@@ -181,15 +181,15 @@ export default function WorkspaceChat({ session, act, username, model, settings,
     try { error(""); attachments.add(files); } catch (e) { error(String(e)); }
   }
   return (
-    <section className="chat">
+    <section className={session.id ? "chat" : "chat fresh"}>
       <header>
         <div>
-          <small>会话</small>
+
           <h1>{session.title}</h1>
         </div>
-        <span className="status">{run ? label[run.status] : "就绪"}</span>
+        {settings}
+        {run && <span className="status">{label[run.status]}</span>}
       </header>
-      {settings}
       {info.context_snapshot && (
         <details className="context">
           <summary>
@@ -207,10 +207,17 @@ export default function WorkspaceChat({ session, act, username, model, settings,
               ? "暂无数据"
               : (100 * info.context_snapshot.cache_hit_rate).toFixed(1) + "%"}
           </p>
+          <Button
+            variant="secondary"
+            disabled={working || busy || !events.length}
+            onClick={() => act(() => submit(true))}
+          >
+            压缩上下文
+          </Button>
         </details>
       )}
       <div className="timeline">
-        {!events.length && <p className="empty">输入问题，或拖入文件开始对话。</p>}
+        {!events.length && <h2 className="empty">有什么可以帮你？</h2>}
         {Array.from(conversations, ([runId, group]) => {
           const activity = group.filter((e) => !["user.message", "run.finished"].includes(e.type) && !e.type.startsWith("step."));
           const decisions = new Map(group.filter(e => e.type === "approval.resolved")
@@ -287,13 +294,17 @@ export default function WorkspaceChat({ session, act, username, model, settings,
             e.preventDefault();
             if (!blocked) act(() => submit(false));
           }}
-          placeholder="描述要完成的任务…"
+          placeholder="输入问题，或拖入文件…"
           aria-label="任务"
         />
-        <p className="muted">{exportPaths.length ? `另有 ${exportPaths.length} 个指定导出路径` : "已修改的输入文件会自动导出；新文件可指定导出路径。"}</p>
+        <div className="row">
+          <Button variant="secondary" disabled={busy} onClick={() => picker.current?.click()}>＋ 附件</Button>
+        <details className="file-options">
+          <summary>文件选项</summary>
+          <div className="file-popover">
+          <p className="muted">{exportPaths.length ? `另有 ${exportPaths.length} 个指定导出路径` : "已修改的输入文件会自动导出；新文件可指定导出路径。"}</p>
         {!!info.current_files?.length && <details><summary>会话文件 · {info.current_files.length}</summary><ul>{info.current_files.map(f => <li key={f.path}>{f.path}</li>)}</ul></details>}
-        <details>
-          <summary>快照与导出文件</summary>
+
           <label>
             输入快照
             <select value={snapshot} onChange={(e) => select(e.target.value)}>
@@ -317,9 +328,8 @@ export default function WorkspaceChat({ session, act, username, model, settings,
             导出相对路径，每行一个
             <textarea value={exports} onChange={(e) => setExports(e.target.value)} />
           </label>
+          </div>
         </details>
-        <div className="row">
-          <Button variant="secondary" disabled={busy} onClick={() => picker.current?.click()}>＋ 附件</Button>
           {working ? (
             <Button
               onClick={() =>
@@ -334,18 +344,13 @@ export default function WorkspaceChat({ session, act, username, model, settings,
           ) : (
             <>
               <Button
+                className="send" aria-label="发送" title="发送"
                 disabled={blocked}
                 onClick={() => act(() => submit(false))}
               >
-                发送 ↑
+                ↑
               </Button>
-              <Button
-                variant="secondary"
-                disabled={busy || !events.length}
-                onClick={() => act(() => submit(true))}
-              >
-                压缩上下文
-              </Button>
+
             </>
           )}
         </div>
@@ -366,7 +371,7 @@ function Event({ e }: { e: PublicEvent }) {
   const d = e.data;
   if (e.type === "user.message" || e.type === "run.finished")
     return (
-      <article className="message">
+      <article className={e.type === "user.message" ? "message user-message" : "message assistant-message"}>
         <small>{e.type === "user.message" ? "你" : "OmniAssistant"}</small>
         <Markdown skipHtml components={{ img: () => null }}>
           {String(d.text || label[String(d.status)] || "")}

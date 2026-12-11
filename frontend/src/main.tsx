@@ -9,6 +9,7 @@ import Workspace from "./Workspace";
 import WorkspaceChat from "./WorkspaceChat";
 import Reports from "./Reports";
 import "./style.css";
+import "./chat.css";
 
 function App() {
   const [view, nav] = useState<View>("对话"),
@@ -114,27 +115,22 @@ function App() {
       onStarted={async (sid) => { await refresh(); select(sid); create(false); }}
       settings={fresh && <details className="context">
         <summary>工作区与模型</summary>
-        <label>工作区<select value={room.workspace_id} onChange={e => setWorkspace(e.target.value)}>
+        <div className="room-options"><label>工作区<select value={room.workspace_id} onChange={e => setWorkspace(e.target.value)}>
           {spaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
         </select></label>
         <label>模型<select value={model || models[0]?.model_id} onChange={e => setModel(e.target.value)}>
           {models.map(m => <option key={m.model_id} value={m.model_id}>{m.display_name}</option>)}
-        </select></label>
+        </select></label></div>
       </details>} />;
   }
   return (
     <div className="shell">
       <button className="mobile-nav" aria-expanded={sidebar} onClick={() => setSidebar(!sidebar)}>会话菜单</button>
+      {sidebar && <button aria-label="关闭会话菜单" className="drawer-shade" onClick={() => setSidebar(false)} />}
       <aside className={sidebar ? "expanded" : ""}>
         <Brand />
-        <nav>
-          {(["对话", "工作区", "用量"] as View[]).map(button)}
-          {user.role === "ADMIN" && button("管理")}
-        </nav>
-        <div className="sidehead">
-          <small>会话历史</small>
           <button
-            className="plain"
+            className="new-chat"
             aria-label="新建会话"
             onClick={() => {
               setSidebar(false);
@@ -144,6 +140,12 @@ function App() {
           >
             ＋ 新对话
           </button>
+        <nav>
+          {(["对话", "工作区", "用量"] as View[]).map(button)}
+          {user.role === "ADMIN" && button("管理")}
+        </nav>
+        <div className="sidehead">
+          <small>会话历史</small>
         </div>
         <div className="sessions">
           {sessions.map((s) => (
@@ -162,7 +164,7 @@ function App() {
           ))}
         </div>
         <footer>
-          {user.username}
+          <span className="profile"><b aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</b><span title={user.username}>{user.username}</span></span>
           <button
             className="plain"
             onClick={() =>

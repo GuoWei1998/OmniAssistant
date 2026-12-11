@@ -54,10 +54,16 @@ try {
   await page.getByLabel("密码", {exact:true}).fill("fixture-password-only");
   await page.getByRole("button", {name:"登录", exact:true}).click();
   const task = page.getByRole("textbox", { name: "任务", exact: true });
+  await task.waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", {name: "会话菜单"}).click();
   await page.getByRole("button", {name: "新建会话"}).click();
   if (await page.locator("aside").isVisible()) throw Error("Mobile sidebar remained open");
+  if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth))
+    throw Error("Chat overflows narrow viewport");
+  await page.getByText("文件选项", {exact:true}).click();
+  await page.getByLabel("导出相对路径，每行一个").waitFor();
+  await page.getByText("文件选项", {exact:true}).click();
   await page.setViewportSize({ width: 1280, height: 800 });
   await task.fill("Reply hello");
   await task.dispatchEvent("keydown", {key: "Enter", isComposing: true});
