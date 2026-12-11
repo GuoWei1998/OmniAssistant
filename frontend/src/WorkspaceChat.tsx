@@ -1,3 +1,4 @@
+import { createUuid } from "./uuid";
 import { Button } from "./components/ui/button";
 import { useState, useEffect, useRef, useLayoutEffect, type ReactNode } from "react";
 import { useAttachments } from "./useAttachments";
@@ -137,7 +138,7 @@ export default function WorkspaceChat({ session, act, username, model, settings,
       const body = JSON.stringify(data);
       let pending = JSON.parse(sessionStorage.getItem(draftKey + ".pending") || "null");
       if (pending?.body !== body) {
-        pending = { body, key: crypto.randomUUID() };
+        pending = { body, key: createUuid() };
         sessionStorage.setItem(draftKey + ".pending", JSON.stringify(pending));
       }
       const result = await api<{session_id?: string; run_id?: string}>(

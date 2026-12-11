@@ -1,3 +1,4 @@
+import { createUuid } from "./uuid";
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 
@@ -40,7 +41,7 @@ export function useAttachments(workspace: string, draftKey: string) {
     for (const file of files) {
       if (current.current.some(a => a.name === file.name)) throw Error("已有同名附件：" + file.name);
       if (current.current.length >= 64) throw Error("每次最多添加 64 个文件");
-      const item = { key: crypto.randomUUID(), name: file.name, file };
+      const item = { key: createUuid(), name: file.name, file };
       update([...current.current, item]);
       void upload(item);
     }

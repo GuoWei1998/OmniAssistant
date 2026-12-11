@@ -38,6 +38,8 @@ try {
   }
   browser = await chromium.launch({ executablePath: process.env.OMNI_TEST_BROWSER });
   const page = await browser.newPage();
+  // Simulate browsers that omit randomUUID on a non-secure origin.
+  await page.addInitScript(() => Object.defineProperty(crypto, "randomUUID", {value: undefined}));
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.goto(url);
