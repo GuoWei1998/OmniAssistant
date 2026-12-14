@@ -162,6 +162,48 @@ def test_run_reads_writes_searches_and_runs_in_same_workspace(tmp_path):
     assert "sandbox.closed" in log
 
 
+def test_worker_start_failure_allows_another_client_in_same_sandbox(tmp_path):
+    api = AgentEnvFixture()
+
+    def handler(request):
+        if request.url.path == "/execs" and json.loads(request.content)["argv"][0] == "curl":
+            return httpx.Response(422, text="cannot start process")
+        return api.reply(request)
+
+    def retry(request):
+        failed = json.loads(request.messages[-1].content)
+        assert failed["error_code"] == "command_start_failed"
+        assert "No connection to the target was attempted" in failed["content"]["message"]
+        return response(
+            call("execute_command", {"argv": ["wget", "-O", "-", "https://example.org"]})
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            runtime = AgentRuntime(
+                FakeProvider(
+                    response(call("execute_command", {"argv": ["curl", "https://example.org"]})),
+                    retry,
+                    response(text="Done."),
+                ),
+                coding_tools(),
+                Approval(),
+                execution_factory=lambda session, events: AgentEnvWorkspace(
+                    MANAGER,
+                    session.workspace,
+                    events,
+                    manager_token="manager-secret",
+                    client=client,
+                ),
+            )
+            return await runtime.run(Session(tmp_path), "Fetch the page", RunConfig())
+
+    result = asyncio.run(scenario())
+    assert result.status == "completed", result.error
+    assert api.submissions[-1]["argv"][0] == "wget"
+    assert api.requests.count(("POST", "manager.example", "/v1/sandboxes")) == 1
+
+
 @pytest.mark.parametrize("result_code", ["sandbox_command_unknown", "sandbox_cleanup"])
 def test_uncertain_command_or_cleanup_fails_run(tmp_path, result_code):
     api = AgentEnvFixture()

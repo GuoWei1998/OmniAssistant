@@ -284,7 +284,15 @@ class AgentEnvWorkspace:
                 raise ToolError("sandbox_protocol", "Invalid Agent-env execution ID.")
             return await self._collect(job, output_limit)
         except _Rejected as error:
-            if job is None and error.status in {400, 401, 404, 422, 429}:
+            if job is None and error.status == 422:
+                raise ToolError(
+                    "command_start_failed",
+                    "Agent-env worker could not start the requested process (HTTP 422). "
+                    "Check whether the executable is installed and runnable. "
+                    "For HTTP requests, try an available client such as wget or Python urllib. "
+                    "No connection to the target was attempted by this command.",
+                ) from error
+            if job is None and error.status in {400, 401, 404, 429}:
                 raise
             await self._abort_command(job)
             raise ExecutionError("sandbox_command_unknown", str(error)) from error

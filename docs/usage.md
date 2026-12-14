@@ -13,6 +13,22 @@ OmniAssistant 的四个 Coding 工具（`read_file` / `write_file` / `search_cod
 | 适用 | 可信的本地仓库 | 需要隔离、可复现或远程执行的场景 |
 | 依赖 | 无 | agent-env manager 可达，且 manager 返回的 worker 地址可达 |
 
+### Docker 沙箱里的 HTTP 客户端
+
+在 Agent-env Manager 使用的 Docker 主机上，从 OmniAssistant 项目根目录执行以下命令。第一步基于现有 Alpine Python 沙箱保留其工具和入口，第二步检查新镜像能否访问成都天气接口。验证成功后再更新 Manager 已配置的镜像标签。
+
+```sh
+docker build --build-arg BASE_IMAGE=agent-env-worker-python:v2 -t agent-env-worker-python:v2-curl - < deploy/Dockerfile.python
+docker run --rm --entrypoint curl agent-env-worker-python:v2-curl -fsS --max-time 15 'https://api.open-meteo.com/v1/forecast?latitude=30.57&longitude=104.07&current=temperature_2m&timezone=Asia%2FShanghai'
+docker tag agent-env-worker-python:v2-curl agent-env-worker-python:v2
+```
+
+在运行工作台的主机更新 OmniAssistant Worker，以启用新的命令启动错误提示，然后在 Web 对话中提交一次新的天气查询。新任务会创建新的沙箱。
+
+```sh
+docker compose --env-file .env -f deploy/docker-compose.yml up -d --build --no-deps worker
+```
+
 ## 2. 调度机制
 
 CLI 在启动时组装 `execution_factory`（`src/omniassistant/cli.py`），Runtime 只接收工作区工厂：

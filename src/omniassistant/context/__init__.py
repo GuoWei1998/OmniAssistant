@@ -48,6 +48,8 @@ class ContextManager:
                 "\nTools use the sandbox workspace. Use relative paths and worker executables. "
                 "The workspace starts with the input files selected for this Run. "
                 "Verify file contents before relying on previous turns. "
+                "For live data, check the requested source in this run. Earlier sandboxes "
+                "may have had different executables or network access. "
                 "Sandbox changes are temporary. The client manages file exports.\n"
             )
         return prompt
