@@ -8,7 +8,6 @@ import { ArtifactCard, ApprovalPreview } from "./RunFiles";
 import Markdown from "react-markdown";
 import { api, send, follow, type PublicEvent } from "./api";
 import { active, label, type Row, type Run, type Act, type Entry } from "./types";
-type Snapshot = { id: string; manifest: { path: string }[] };
 type RunSummary = Pick<Run, "id" | "artifact_manifest">;
 
 export default function WorkspaceChat({ session, act, username, model, settings, contextHost, onStarted }: {
@@ -22,11 +21,7 @@ export default function WorkspaceChat({ session, act, username, model, settings,
   const editor = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
 
-
-  const [shots, setShots] = useState<Snapshot[]>([]),
-    [snapshot, select] = useState(() => sessionStorage.getItem(draftKey + ".snapshot") || ""),
-    [task, input] = useState(() => sessionStorage.getItem(draftKey) || ""),
-    [exports, setExports] = useState(() => sessionStorage.getItem(draftKey + ".exports") || "");
+  const [task, input] = useState(() => sessionStorage.getItem(draftKey) || "");
   const [events, setEvents] = useState<PublicEvent[]>([]),
     [run, setRun] = useState<Run | null>(null),
     [info, setInfo] = useState(session);
@@ -35,21 +30,6 @@ export default function WorkspaceChat({ session, act, username, model, settings,
     [err, error] = useState("");
   const [runs, setRuns] = useState<RunSummary[]>([]);
 
-  useEffect(() => {
-    let current = true;
-    api<Snapshot[]>(`/workspaces/${session.workspace_id}/snapshots`)
-      .then((x) => {
-        if (!current) return;
-        setShots(x);
-
-      })
-      .catch((e) => error(String(e)));
-    return () => { current = false; };
-  }, [session.workspace_id, revision]);
-  useEffect(() => {
-    sessionStorage.setItem(draftKey + ".snapshot", snapshot);
-    sessionStorage.setItem(draftKey + ".exports", exports);
-  }, [draftKey, snapshot, exports]);
   useLayoutEffect(() => {
     if (editor.current) { editor.current.style.height = "auto"; editor.current.style.height = Math.min(editor.current.scrollHeight, 200) + "px"; }
   }, [task]);
@@ -115,28 +95,25 @@ export default function WorkspaceChat({ session, act, username, model, settings,
     sending.current = true;
     setBusy(true);
     try {
-      const sources = [snapshot, ...attachments.items.map(a => a.snapshot!)].filter(Boolean);
+      const sources = attachments.items.map(a => a.snapshot!);
       let inputId = sources[0] || "";
       if (sources.length > 1 && !compact) {
         const signature = JSON.stringify(sources);
         let merged = JSON.parse(sessionStorage.getItem(draftKey + ".merged") || "null");
         if (merged?.sources !== signature) {
-          const combined = await api<Snapshot>(`/workspaces/${session.workspace_id}/snapshots/merge`, send("POST", sources));
+          const combined = await api<{ id: string }>(`/workspaces/${session.workspace_id}/snapshots/merge`, send("POST", sources));
           merged = { sources: signature, id: combined.id };
           sessionStorage.setItem(draftKey + ".merged", JSON.stringify(merged));
         }
         inputId = merged.id;
       }
       const data = compact
-        ? { focus: task, snapshot_id: snapshot }
+        ? { focus: task, snapshot_id: "" }
         : {
             task,
             snapshot_id: inputId,
             ...(!session.id && {workspace_id: session.workspace_id, model_id: model}),
-            export_paths: exports
-              .split("\n")
-              .map((p) => p.trim())
-              .filter(Boolean),
+            export_paths: [],
           };
       const body = JSON.stringify(data);
       let pending = JSON.parse(sessionStorage.getItem(draftKey + ".pending") || "null");
@@ -159,8 +136,6 @@ export default function WorkspaceChat({ session, act, username, model, settings,
       sessionStorage.removeItem(draftKey + ".merged");
       sessionStorage.removeItem(draftKey + ".exports");
       sessionStorage.removeItem(draftKey + ".snapshot");
-      setExports("");
-      select("");
       input("");
       bump((v) => v + 1);
     } finally {
@@ -176,10 +151,7 @@ export default function WorkspaceChat({ session, act, username, model, settings,
     else conversations.set(event.run_id, [event]);
   }
   const artifactsByRun = new Map(runs.map((r) => [r.id, r.artifact_manifest]));
-  const exportPaths = exports.split("\n").map((path) => path.trim()).filter(Boolean);
-  const selectedFiles = shots.find((s) => s.id === snapshot)?.manifest || [];
-  const existingPaths = new Set([...(info.current_files || []), ...selectedFiles].map(f => f.path));
-  const files = Array.from(new Set([...existingPaths, ...attachments.items.map(a => a.name)]));
+  const existingPaths = new Set(info.current_files?.map(f => f.path));
   const blocked = busy || working || !task.trim() || attachments.items.some(a => !a.snapshot) || (!session.id && !model);
   function addFiles(files: File[]) {
     try { error(""); attachments.add(files); } catch (e) { error(String(e)); }
@@ -281,37 +253,6 @@ export default function WorkspaceChat({ session, act, username, model, settings,
         />
         <div className="row">
           <Button variant="secondary" disabled={busy} onClick={() => picker.current?.click()}>＋ 附件</Button>
-        <details className="file-options">
-          <summary>文件选项</summary>
-          <div className="file-popover">
-          <p className="muted">{exportPaths.length ? `另有 ${exportPaths.length} 个指定导出路径` : "已修改的输入文件会自动导出；新文件可指定导出路径。"}</p>
-        {!!info.current_files?.length && <details><summary>会话文件 · {info.current_files.length}</summary><ul>{info.current_files.map(f => <li key={f.path}>{f.path}</li>)}</ul></details>}
-
-          <label>
-            输入快照
-            <select value={snapshot} onChange={(e) => select(e.target.value)}>
-              <option value="">{info.current_files?.length ? "沿用会话文件" : "空工作目录"}</option>
-              {shots.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.manifest.map((f) => f.path).slice(0, 2).join("、")} · {s.id.slice(0, 8)}
-                </option>
-              ))}
-            </select>
-          </label>
-          {files.length > 0 && <fieldset className="export-files">
-            <legend>即使内容未变也导出</legend>
-            {files.map(path => <label key={path}>
-              <input type="checkbox" checked={exportPaths.includes(path)}
-                onChange={(e) => setExports((e.target.checked ? [...exportPaths, path] : exportPaths.filter((p) => p !== path)).join("\n"))} />
-              {path}
-            </label>)}
-          </fieldset>}
-          <label>
-            导出相对路径，每行一个
-            <textarea value={exports} onChange={(e) => setExports(e.target.value)} />
-          </label>
-          </div>
-        </details>
           {working ? (
             <Button
               onClick={() =>

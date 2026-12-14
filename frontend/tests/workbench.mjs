@@ -63,9 +63,7 @@ try {
   if (await page.locator("aside").isVisible()) throw Error("Mobile sidebar remained open");
   if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth))
     throw Error("Chat overflows narrow viewport");
-  await page.getByText("文件选项", {exact:true}).click();
-  await page.getByLabel("导出相对路径，每行一个").waitFor();
-  await page.getByText("文件选项", {exact:true}).click();
+  if (await page.getByText("文件选项", {exact:true}).count()) throw Error("Obsolete file options visible");
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByRole("button", {name: /上下文用量/}).hover();
   await page.getByText("暂无用量，任务完成后更新。").waitFor();
