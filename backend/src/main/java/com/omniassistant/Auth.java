@@ -124,8 +124,16 @@ class Auth {
         redis.delete("auth:refresh:" + Db.text(b, "refresh_token", 100));
     }
 
+    @PutMapping("/me/auto-approve")
+    Map<String, Object> autoApprove(Principal p, @RequestBody JsonNode body) {
+        var enabled = body.path("enabled");
+        if (!enabled.isBoolean()) throw Db.bad("enabled must be a boolean");
+        return db.one("update users set auto_approve=? where id=? returning auto_approve",
+            enabled.booleanValue(), p.getName());
+    }
+
     @GetMapping("/me")
     Map<String, Object> me(Principal p) {
-        return db.one("select id,username,role,daily_token_limit from users where id=?", p.getName());
+        return db.one("select id,username,role,daily_token_limit,auto_approve from users where id=?", p.getName());
     }
 }

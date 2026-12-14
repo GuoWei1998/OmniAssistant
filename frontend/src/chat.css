@@ -75,3 +75,16 @@
 .shell .project-threads { border-left: 1px solid var(--line); margin-left: 19px; padding-left: 5px; }
 .project-home { max-width: 780px; }
 .project-home h2, .project-files { margin-top: 32px; }
+
+.history-section > summary { cursor: pointer; padding: 6px 12px; margin-top: 12px; font-size: 13px; color: var(--muted); }
+.side-controls { display: flex; align-items: center; justify-content: space-between; min-height: 38px; margin-bottom: 6px; }
+.context-meter { position: relative; }
+.shell .meter-trigger { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; }
+.meter-ring { width: 19px; height: 19px; border-radius: 50%; mask-image: radial-gradient(circle, transparent 46%, black 50%); }
+.meter-panel { position: absolute; bottom: 100%; left: 0; z-index: 4; width: min(260px, 70vw); padding: 14px; background: white; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 4px 18px #20263215; font-size: 13px; }
+.meter-panel p { margin: 6px 0; color: var(--muted); }
+.side-controls .auto-approve { display: flex; align-items: center; gap: 7px; margin: 0; padding: 5px; cursor: pointer; font-size: 13px; }
+.auto-approve input { appearance: none; width: 30px; height: 18px; padding: 2px; margin: 0; border: 0; border-radius: 12px; background: #777e89; cursor: pointer; }
+.auto-approve input::before { content: ""; display: block; height: 14px; width: 14px; border-radius: 50%; background: white; }
+.auto-approve input:checked { background: #305e50; }
+.auto-approve input:checked::before { transform: translateX(12px); }

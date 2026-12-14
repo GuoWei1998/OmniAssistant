@@ -13,7 +13,7 @@ import "./chat.css";
 
 function App() {
   const [view, nav] = useState<View>("对话"),
-    [user, setUser] = useState({ username: "", role: "" }),
+    [user, setUser] = useState({ username: "", role: "", auto_approve: false }),
     [err, error] = useState("");
   const [spaces, setSpaces] = useState<Entry[]>([]),
     [sessions, setSessions] = useState<Entry[]>([]),
@@ -26,6 +26,8 @@ function App() {
   const [saving, setSaving] = useState(false);
   const [model, setModel] = useState("");
   const [sidebar, setSidebar] = useState(false);
+  const [changingApproval, setChangingApproval] = useState(false);
+  const [contextHost, setContextHost] = useState<HTMLDivElement | null>(null);
   const act: Act = (fn) => {
     error("");
     fn().catch((e) => error(String(e)));
@@ -132,7 +134,7 @@ function App() {
       id: "", title: project ? project.name + " / 新对话" : "新对话", workspace_id: project?.id || personal,
       name: "", status: "ACTIVE",
     } : current;
-    content = <WorkspaceChat key={room.id || room.workspace_id} session={room} act={act}
+    content = <WorkspaceChat key={room.id || room.workspace_id} session={room} act={act} contextHost={contextHost}
       username={user.username} model={model || models[0]?.model_id || ""}
       onStarted={async (sid) => { await refresh(); select(sid); create(false); }}
       settings={fresh && <details className="context">
@@ -157,7 +159,7 @@ function App() {
             ＋ 新对话
           </button>
         <div className="history-groups">
-          <div className="sidehead"><small>项目</small></div>
+          <details className="history-section" open><summary>项目</summary>
           <button className="plain create-project" aria-expanded={newProject} onClick={() => setNewProject(!newProject)}>＋ 新建项目</button>
           {newProject && <form className="project-form" onSubmit={e => {
             e.preventDefault();
@@ -186,13 +188,32 @@ function App() {
               </div>}
             </div>
           ))}
-          <div className="sidehead"><small>对话</small></div>
+          </details>
+          <details className="history-section" open><summary>对话</summary>
           <div className="sessions">{sessions.filter(s => s.workspace_id === personal).map(chatButton)}</div>
+          </details>
         </div>
         <nav className="account-nav">
           {button("用量")}
           {user.role === "ADMIN" && button("管理")}
         </nav>
+        <div className="side-controls">
+          <div ref={setContextHost} />
+          <label className="auto-approve" title="为此账号的所有对话自动批准工具调用，包括正在等待的请求">
+            <input type="checkbox" role="switch" checked={user.auto_approve} disabled={changingApproval}
+              onChange={e => {
+                const enabled = e.target.checked;
+                setChangingApproval(true);
+                act(async () => {
+                  try {
+                    const setting = await api<{auto_approve: boolean}>("/auth/me/auto-approve", send("PUT", {enabled}));
+                    setUser(old => ({...old, ...setting}));
+                  } finally { setChangingApproval(false); }
+                });
+              }} />
+            自动审批
+          </label>
+        </div>
         <footer>
           <span className="profile"><b aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</b><span title={user.username}>{user.username}</span></span>
           <button

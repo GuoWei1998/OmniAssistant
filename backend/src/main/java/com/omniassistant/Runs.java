@@ -272,6 +272,7 @@ class Runs {
                 b.path("preview").asText()
             )
         );
+        decision(id, approval, null, null);
     }
 
     @Transactional
@@ -282,6 +283,14 @@ class Runs {
         String state = (String) a.get("status");
         if (state.equals("pending")) {
             if (!((Timestamp) a.get("expires_at")).toInstant().isAfter(Instant.now())) desired = "timeout";
+            boolean automatic = false;
+            if (desired == null && Boolean.TRUE.equals(db.one(
+                "select auto_approve from users where id=?", r.get("user_id")
+            ).get("auto_approve"))) {
+                automatic = true;
+                user = (String) r.get("user_id");
+                desired = "approved";
+            }
             if (desired != null) {
                 state = desired;
                 db.sql.update(
@@ -298,7 +307,7 @@ class Runs {
                     run,
                     "decision:" + approval,
                     "approval.resolved",
-                    Map.of("approval_id", approval, "status", state)
+                    Map.of("approval_id", approval, "status", state, "automatic", automatic)
                 );
             }
         } else if (desired != null && !desired.equals(state)) throw Db.conflict(

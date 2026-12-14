@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import ContextMeter from "./ContextMeter";
 import { createUuid } from "./uuid";
 import { Button } from "./components/ui/button";
 import { useState, useEffect, useRef, useLayoutEffect, type ReactNode } from "react";
@@ -9,8 +11,9 @@ import { active, label, type Row, type Run, type Act, type Entry } from "./types
 type Snapshot = { id: string; manifest: { path: string }[] };
 type RunSummary = Pick<Run, "id" | "artifact_manifest">;
 
-export default function WorkspaceChat({ session, act, username, model, settings, onStarted }: {
+export default function WorkspaceChat({ session, act, username, model, settings, contextHost, onStarted }: {
   session: Entry; act: Act; username: string; model: string; settings: ReactNode;
+  contextHost: HTMLElement | null;
   onStarted: (id: string) => Promise<void>;
 }) {
   const draftKey = JSON.stringify(["omni.draft", username, session.id || session.workspace_id]);
@@ -191,38 +194,16 @@ export default function WorkspaceChat({ session, act, username, model, settings,
         {settings}
         {run && <span className="status">{label[run.status]}</span>}
       </header>
-      {info.context_snapshot && (
-        <details className="context">
-          <summary>
-            上下文 {info.context_snapshot.total} / {info.context_snapshot.hard} tokens
-          </summary>
-          <progress value={info.context_snapshot.total} max={Math.max(1, info.context_snapshot.hard)} />
-          <p>
-            系统 {info.context_snapshot.system} · 项目指令 {info.context_snapshot.instructions} · 工具{" "}
-            {info.context_snapshot.tools} · 摘要 {info.context_snapshot.summary} · 历史{" "}
-            {info.context_snapshot.history}
-          </p>
-          <p>
-            缓存命中率{" "}
-            {info.context_snapshot.cache_hit_rate == null
-              ? "暂无数据"
-              : (100 * info.context_snapshot.cache_hit_rate).toFixed(1) + "%"}
-          </p>
-          <Button
-            variant="secondary"
-            disabled={working || busy || !events.length}
-            onClick={() => act(() => submit(true))}
-          >
-            压缩上下文
-          </Button>
-        </details>
+      {contextHost && createPortal(
+        <ContextMeter snapshot={info.context_snapshot} disabled={working || busy || !events.length}
+          compact={() => act(() => submit(true))} />, contextHost
       )}
       <div className="timeline">
         {!events.length && <h2 className="empty">有什么可以帮你？</h2>}
         {Array.from(conversations, ([runId, group]) => {
           const activity = group.filter((e) => !["user.message", "run.finished"].includes(e.type) && !e.type.startsWith("step."));
           const decisions = new Map(group.filter(e => e.type === "approval.resolved")
-            .map(e => [e.data.approval_id, String(e.data.status)]));
+            .map(e => [e.data.approval_id, e.data.automatic === true ? "自动批准" : String(e.data.status)]));
           const artifacts = artifactsByRun.get(runId) || [];
           return (
             <div key={runId}>

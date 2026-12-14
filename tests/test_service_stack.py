@@ -424,6 +424,18 @@ def test_web_task_approval_export_and_replay(tmp_path):
                     c.post(path + "/cancel", headers=a).raise_for_status()
                     wait_for(lambda d: d["status"] == "cancelled")
                 assert current_version() == baseline
+
+            setting = "/auth/me/auto-approve"
+            c.put(setting, headers=a, json={"enabled": True}).raise_for_status()
+            assert c.get("/auth/me", headers=b).json()["data"]["auto_approve"] is False
+            path = new_run()
+            finished = wait_for(lambda d: d["status"] == "completed")
+            assert [row["status"] for row in finished["approvals"]] == ["approved"]
+            c.put(setting, headers=a, json={"enabled": False}).raise_for_status()
+            path = new_run()
+            wait_for(lambda d: d["status"] == "waiting_approval")
+            c.post(path + "/cancel", headers=a).raise_for_status()
+            wait_for(lambda d: d["status"] == "cancelled")
     finally:
         hold.clear()
         proc.terminate()
