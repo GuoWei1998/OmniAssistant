@@ -1,5 +1,7 @@
 ARG BASE_IMAGE=agent-env-worker:v2
 FROM ${BASE_IMAGE}
 USER root
-RUN apk add --no-cache python3 curl ca-certificates
+# 该构建宿主会把新装文件掩码成 0750；沙箱以 65534 运行，需显式放开读/执行。
+RUN apk add --no-cache python3 curl ca-certificates \
+ && chmod -R a+rX /usr/bin /usr/lib /etc/ssl /usr/share/ca-certificates
 USER 65534:65534
