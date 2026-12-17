@@ -26,6 +26,8 @@ def compose_prompt(workspace: Path, environment: str) -> str:
             "Verify file contents before relying on previous turns. "
             "For live data, check the requested source in this run. Earlier sandboxes "
             "may have had different executables or network access. "
+            "Batch related data collection into one script and print a compact summary "
+            "instead of many small overlapping probes. "
             "Sandbox changes are temporary. The client manages file exports.\n"
         )
     return prompt

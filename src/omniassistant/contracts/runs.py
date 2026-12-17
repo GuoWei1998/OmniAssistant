@@ -10,7 +10,7 @@ RunStatus = Literal["completed", "failed", "cancelled", "limited"]
 @dataclass(frozen=True)
 class RunConfig:
     model: str = "deepseek-flash"
-    max_steps: int = 20
+    max_steps: int = 80
     model_timeout_s: float = 60
     tool_timeout_s: float = 30
     max_output_tokens: int = 8192
