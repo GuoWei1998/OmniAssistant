@@ -155,7 +155,7 @@ def test_run_reads_writes_searches_and_runs_in_same_workspace(tmp_path):
     assert source.read_text() == "before\n"
     assert len([request for request in api.requests if request[2] == "/v1/sandboxes"]) == 1
     assert api.requests[-1] == ("DELETE", "manager.example", f"/v1/sandboxes/{SANDBOX}")
-    assert api.submissions[-1] == {"argv": ["test-tool"], "cwd": "src", "timeout_seconds": 30}
+    assert api.submissions[-1] == {"argv": ["test-tool"], "cwd": "src", "timeout_seconds": 28}
     assert [request.tool_name for request in approvals.requests] == [
         "write_file",
         "execute_command",
@@ -338,6 +338,41 @@ def test_worker_deadline_is_a_tool_timeout_with_confirmed_exit(tmp_path):
             return await runtime.submit(Session(tmp_path), TaskIntent("Run a command", RunConfig()))
 
     assert asyncio.run(scenario()).status == "completed"
+    assert ("DELETE", "worker.example", f"/execs/{JOB}") not in api.requests
+
+
+def test_worker_deadline_fires_before_local_timeout_and_keeps_sandbox(tmp_path):
+    api = AgentEnvFixture()
+    streams = []
+
+    def handler(request):
+        if request.url.path.endswith("/events"):
+            streams.append(request)
+            if len(streams) == 1:
+                return httpx.Response(
+                    200,
+                    text='{"seq":1,"kind":"context deadline exceeded"}\n'
+                    '{"seq":2,"kind":"exit","exit_code":-1}\n',
+                )
+        return api.reply(request)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            workspace = AgentEnvWorkspace(
+                MANAGER,
+                tmp_path,
+                RunEvents(MemorySink(), "s", "r"),
+                manager_token="manager-secret",
+                client=client,
+            )
+            with pytest.raises(TimeoutError):
+                await workspace.command(["noop"], ".", 30, 100)
+            assert api.submissions[0]["timeout_seconds"] < 30
+            output = await workspace.command(["noop"], ".", 30, 100)
+            assert output.exit_code == 0 and output.stdout == b"verified\n"
+            await workspace.close()
+
+    asyncio.run(scenario())
     assert ("DELETE", "worker.example", f"/execs/{JOB}") not in api.requests
 
 

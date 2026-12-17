@@ -276,7 +276,13 @@ class AgentEnvWorkspace:
                 base + "/execs",
                 headers,
                 "command",
-                json={"argv": argv, "cwd": cwd, "timeout_seconds": min(300, math.ceil(timeout_s))},
+                json={
+                    "argv": argv,
+                    "cwd": cwd,
+                    # The worker deadline must fire before the local tool timeout:
+                    # a local expiry cancels the stream and marks the sandbox broken.
+                    "timeout_seconds": min(300, max(1, math.ceil(timeout_s) - 2)),
+                },
             )
             job = record.get("id")
             if not isinstance(job, str) or not ID_FORMAT.fullmatch(job):
