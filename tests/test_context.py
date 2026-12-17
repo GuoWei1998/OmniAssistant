@@ -5,14 +5,19 @@ from dataclasses import replace
 import pytest
 from helpers import Approval, FakeProvider, call, response
 
+from omniassistant.bootstrap import build_engine
 from omniassistant.context import ContextManager
 from omniassistant.context.compaction import HEADINGS
 from omniassistant.context.instructions import load_instructions
+from omniassistant.contracts.messages import Message, Usage
+from omniassistant.contracts.requests import CompactIntent, TaskIntent
+from omniassistant.contracts.runs import RunConfig
 from omniassistant.errors import ModelError
-from omniassistant.models import Message, RunConfig, Session, ToolResult, Usage
-from omniassistant.runtime import AgentRuntime
-from omniassistant.session_store import INTERRUPTED, SessionStore
+from omniassistant.infrastructure.persistence.journal import JournalRepository
+from omniassistant.sessions.service import INTERRUPTED, SessionWrite
+from omniassistant.sessions.transcript import Session
 from omniassistant.tools import coding_tools
+from omniassistant.tools.protocol import ToolResult
 
 
 def summary():
@@ -31,7 +36,7 @@ def old_batch():
 
 
 def runtime(provider):
-    return AgentRuntime(provider, coding_tools(), Approval(), include_global_instructions=False)
+    return build_engine(provider, coding_tools(), Approval(), include_global_instructions=False)
 
 
 def run(coro):
@@ -39,7 +44,7 @@ def run(coro):
 
 
 def store(path):
-    return SessionStore(path / ".omniassistant/sessions")
+    return JournalRepository(path / ".omniassistant/sessions")
 
 
 def test_prune_then_compact_and_replay(tmp_path):
@@ -57,15 +62,17 @@ def test_prune_then_compact_and_replay(tmp_path):
     session = Session(tmp_path, history=initial)
     provider = FakeProvider(summary(), replace(response(text="done"), usage=Usage(2000, 2, 500)))
     result = run(
-        runtime(provider).run(
+        runtime(provider).submit(
             session,
-            "继续验证",
-            RunConfig(
-                max_steps=1,
-                context_limit=15000,
-                max_output_tokens=500,
-                compact_threshold=0.65,
-                retain_ratio=0.1,
+            TaskIntent(
+                "继续验证",
+                RunConfig(
+                    max_steps=1,
+                    context_limit=15000,
+                    max_output_tokens=500,
+                    compact_threshold=0.65,
+                    retain_ratio=0.1,
+                ),
             ),
         )
     )
@@ -96,7 +103,9 @@ def test_pruning_alone_skips_summary(tmp_path):
     config = RunConfig(
         context_limit=8000, max_output_tokens=500, retain_ratio=0.04, compact_threshold=0.6
     )
-    assert run(runtime(provider).run(session, "continue", config)).status == "completed"
+    assert (
+        run(runtime(provider).submit(session, TaskIntent("continue", config))).status == "completed"
+    )
     assert len(provider.requests) == 1
     assert session.history[0] == batch[0]
     assert json.loads(session.history[1].content)["cleared"]
@@ -118,14 +127,16 @@ def test_failed_summary_falls_back_only_under_hard_limit(tmp_path, invalid):
         )
         provider = FakeProvider(invalid, response(text="OK"))
         result = run(
-            runtime(provider).run(
+            runtime(provider).submit(
                 session,
-                "task",
-                RunConfig(
-                    context_limit=8000,
-                    max_output_tokens=1000,
-                    retain_ratio=0.05,
-                    compact_threshold=0.6,
+                TaskIntent(
+                    "task",
+                    RunConfig(
+                        context_limit=8000,
+                        max_output_tokens=1000,
+                        retain_ratio=0.05,
+                        compact_threshold=0.6,
+                    ),
                 ),
             )
         )
@@ -140,7 +151,7 @@ def test_provider_overflow_only_retries_once(tmp_path):
     )
     overflow = ModelError("context_budget", "over window")
     provider = FakeProvider(overflow, summary(), overflow)
-    result = run(runtime(provider).run(session, "new task", RunConfig()))
+    result = run(runtime(provider).submit(session, TaskIntent("new task", RunConfig())))
     assert result.stop_reason == "context_budget" and result.steps == 1
     assert len(provider.requests) == 3
     assert provider.requests[-1].messages[-1].content == "new task"
@@ -155,11 +166,11 @@ def test_repeated_manual_compaction_keeps_original_words(tmp_path):
     config = RunConfig()
     for action in ("compact", "task", "compact"):
         if action == "compact":
-            result = run(agent.run(session, "", config, compact_focus="tests"))
+            result = run(agent.compact(session, CompactIntent("tests", config)))
             assert result.steps == 0
             assert provider.requests[-1].messages[-1].content.endswith("tests")
         else:
-            result = run(agent.run(session, "new constraint", config))
+            result = run(agent.submit(session, TaskIntent("new constraint", config)))
         assert result.status == "completed"
     assert session.history[0].provider_state["originals"] == "exact words\n\nnew constraint"
     assert sum("originals" in m.provider_state for m in session.history) == 1
@@ -176,9 +187,9 @@ def test_instruction_scope_and_session_lifetime(tmp_path, monkeypatch):
     assert text.index("global instruction") < text.index("project convention")
     session = Session(tmp_path)
     agent = runtime(FakeProvider(response(text="one"), response(text="two")))
-    run(agent.run(session, "first", RunConfig()))
+    run(agent.submit(session, TaskIntent("first", RunConfig())))
     project.write_text("updated instruction")
-    run(agent.run(session, "second", RunConfig()))
+    run(agent.submit(session, TaskIntent("second", RunConfig())))
     assert "project convention" in agent.provider.requests[-1].messages[0].content
     restored = store(tmp_path).load(tmp_path, "last")
     agent.context(restored, RunConfig(), "local")
@@ -191,13 +202,15 @@ def test_instruction_scope_and_session_lifetime(tmp_path, monkeypatch):
 def test_torn_journal_resume_warns_and_never_executes_incomplete_batch(tmp_path):
     session = Session(tmp_path)
     journal = store(tmp_path)
-    journal.start(session, "aborted", [Message("user", "original")])
+    writer = SessionWrite(journal, session)
+    writer.start("aborted", session.model, "original")
+    writer.close()
     with journal.path(session.session_id).open("ab") as stream:
         stream.write(b'{"type":"messages","messages":[{"role":"assistant"')
     restored = journal.load(tmp_path, "last")
     assert restored.interrupted
     provider = FakeProvider(response(text="checked"))
-    run(runtime(provider).run(restored, "inspect", RunConfig()))
+    run(runtime(provider).submit(restored, TaskIntent("inspect", RunConfig())))
     assert [m.content for m in provider.requests[0].messages[1:]] == [
         "original",
         INTERRUPTED,
@@ -221,8 +234,9 @@ import asyncio, os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[3])
 from helpers import Approval, FakeProvider, call, response
-from omniassistant.models import RunConfig, Session
-from omniassistant.runtime import AgentRuntime
+from omniassistant.contracts.runs import RunConfig
+from omniassistant.sessions.transcript import Session
+from omniassistant.bootstrap import build_engine
 from omniassistant.tools import coding_tools
 
 def observe(event):
@@ -231,9 +245,10 @@ def observe(event):
 
 batch = response(call("write_file", {"path": "effect", "content": "done"}, "write"),
                  call("read_file", {"path": "effect"}, "read"))
-agent = AgentRuntime(FakeProvider(batch), coding_tools(), Approval(), observer=observe,
+from omniassistant.contracts.requests import TaskIntent
+agent = build_engine(FakeProvider(batch), coding_tools(), Approval(), observer=observe,
                      include_global_instructions=False)
-asyncio.run(agent.run(Session(Path(sys.argv[1])), "do work", RunConfig()))
+asyncio.run(agent.submit(Session(Path(sys.argv[1])), TaskIntent("do work", RunConfig())))
 """
     result = subprocess.run(
         [sys.executable, "-c", program, str(tmp_path), stop_at, str(Path(__file__).parent)],
@@ -248,13 +263,15 @@ asyncio.run(agent.run(Session(Path(sys.argv[1])), "do work", RunConfig()))
     )
     provider = FakeProvider(response(text="workspace inspected"))
     agent = runtime(provider)
-    assert run(agent.run(session, "inspect state", RunConfig())).status == "completed"
+    assert (
+        run(agent.submit(session, TaskIntent("inspect state", RunConfig()))).status == "completed"
+    )
     assert not agent.approval.requests
     assert (tmp_path / "effect").exists() == written
 
 
 def test_interactive_context_commands_and_resume(tmp_path, monkeypatch, capsys):
-    from omniassistant import cli
+    from omniassistant.entrypoints import cli
 
     class Provider(FakeProvider):
         async def aclose(self):
@@ -287,12 +304,12 @@ def test_interactive_context_commands_and_resume(tmp_path, monkeypatch, capsys):
 def test_active_and_stale_sessions_cannot_overwrite_newer_history(tmp_path):
     active = Session(tmp_path)
     agent = runtime(FakeProvider(response(text="first"), response(text="second")))
-    run(agent.run(active, "one", RunConfig()))
+    run(agent.submit(active, TaskIntent("one", RunConfig())))
     journal = store(tmp_path)
     stale = journal.load(tmp_path, "last")
     with journal.acquire(active), pytest.raises(ValueError, match="another process"):
         journal.load(tmp_path, "last")
-    run(agent.run(active, "two", RunConfig()))
-    result = run(agent.run(stale, "stale", RunConfig()))
+    run(agent.submit(active, TaskIntent("two", RunConfig())))
+    result = run(agent.submit(stale, TaskIntent("stale", RunConfig())))
     assert result.stop_reason == "log_error"
     assert journal.load(tmp_path, "last").history == active.history

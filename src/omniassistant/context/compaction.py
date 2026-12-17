@@ -1,6 +1,6 @@
 """Summaries carry a bounded copy of original user constraints across compactions."""
 
-from omniassistant.models import Message
+from omniassistant.contracts.messages import Message
 
 HEADINGS = ("用户目标与约束", "关键发现", "已修改文件", "错误与已尝试的方法", "当前进度", "下一步")
 

@@ -14,22 +14,27 @@ from uuid import uuid4
 
 import httpx
 
-from omniassistant.adapters.agent_env import AgentEnvWorkspace, transfer_paths
+from omniassistant.application import execute
+from omniassistant.bootstrap import build_engine
 from omniassistant.config import Settings
+from omniassistant.contracts.requests import CompactIntent, TaskIntent
+from omniassistant.contracts.runs import RunConfig
 from omniassistant.errors import ExecutionError
-from omniassistant.models import RunConfig, Session
-from omniassistant.providers.deepseek import DeepSeekProvider
-from omniassistant.runtime import AgentRuntime
-from omniassistant.session_store import SessionStore
-from omniassistant.tools import coding_tools
-from omniassistant.worker.protocol import (
+from omniassistant.infrastructure.persistence.journal import JournalRepository
+from omniassistant.infrastructure.transport.worker_protocol import (
+    load_receipt,
     public_event,
     redact,
     run_lock,
     save,
+    save_receipt,
     uuid_key,
     verify_snapshot,
 )
+from omniassistant.services.api.deepseek import DeepSeekProvider
+from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, transfer_paths
+from omniassistant.sessions.transcript import Session
+from omniassistant.tools import coding_tools
 
 LOG = logging.getLogger(__name__)
 
@@ -115,7 +120,7 @@ class Job:
         uploads = verify_snapshot(root, claim["manifest"])
         sid = uuid_key(claim["session_id"])
         sessions = self.worker.private / "sessions"
-        store = SessionStore(sessions)
+        store = JournalRepository(sessions)
         session = (
             store.load(root, sid) if store.path(sid).exists() else Session(root, session_id=sid)
         )
@@ -156,7 +161,7 @@ class Job:
             )
             return self.sandbox
 
-        runtime = AgentRuntime(
+        runtime = build_engine(
             provider,
             coding_tools(),
             self,
@@ -167,15 +172,12 @@ class Job:
         )
         try:
             await self.check()
-            running = asyncio.create_task(
-                runtime.run(
-                    session,
-                    claim["task"],
-                    config,
-                    run_id=self.run,
-                    compact_focus=claim["task"] if compact else None,
-                )
+            intent = (
+                CompactIntent(claim["task"], config, self.run)
+                if compact
+                else TaskIntent(claim["task"], config, self.run)
             )
+            running = asyncio.create_task(execute(runtime, session, intent))
             try:
                 while not running.done():
                     await self.project()
@@ -276,7 +278,7 @@ class Worker:
                     return
                 receipt = directory / "receipt.json"
                 if receipt.exists():
-                    saved = json.loads(receipt.read_text())
+                    saved = load_receipt(receipt)
                     await self.deliver(Job(self, run, saved["attempt_id"]), saved["result"])
                     return
                 job = Job(self, run, str(uuid4()))
@@ -300,7 +302,7 @@ class Worker:
                     }
                 if result.get("status") == "interrupted":
                     await self.cleanup(job)
-                save(receipt, {"attempt_id": job.attempt, "result": result})
+                save_receipt(receipt, job.attempt, result)
                 await self.deliver(job, result)
 
     async def cleanup(self, job, sandbox=None):
@@ -331,7 +333,7 @@ class Worker:
                             continue
                         receipt = job.directory / "receipt.json"
                         if receipt.exists():
-                            result = json.loads(receipt.read_text())["result"]
+                            result = load_receipt(receipt)["result"]
                         else:
                             await self.cleanup(job, stale.get("sandbox_id"))
                             result = {
@@ -339,7 +341,7 @@ class Worker:
                                 "stop_reason": "worker_lost",
                                 "artifacts": [],
                             }
-                            save(receipt, {"attempt_id": job.attempt, "result": result})
+                            save_receipt(receipt, job.attempt, result)
                         await self.deliver(job, result)
             except (httpx.HTTPError, OSError, ExecutionError):
                 LOG.warning("Worker reconciliation unavailable")

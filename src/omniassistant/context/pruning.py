@@ -3,7 +3,7 @@
 import json
 from dataclasses import replace
 
-from omniassistant.models import Message
+from omniassistant.contracts.messages import Message
 
 
 def replacements(history: list[Message], stop: int) -> dict[int, Message]:

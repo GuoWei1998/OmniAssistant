@@ -8,7 +8,8 @@ import re
 from contextlib import contextmanager
 from uuid import UUID
 
-from omniassistant.adapters.agent_env import TRANSFER_LIMIT, transfer_paths
+from omniassistant.errors import ExecutionError
+from omniassistant.services.workspace.agent_env import TRANSFER_LIMIT, transfer_paths
 from omniassistant.tools.workspace import read_bytes
 
 SAFE_FIELDS = {
@@ -103,3 +104,14 @@ def verify_snapshot(root, manifest):
             raise ValueError("Snapshot integrity check failed")
         total += len(data)
     return paths
+
+
+def load_receipt(path):
+    record = json.loads(path.read_text())
+    if record.get("schema_version") != 1:
+        raise ExecutionError("receipt_version", "Unsupported Worker receipt version.")
+    return record
+
+
+def save_receipt(path, attempt_id, result):
+    save(path, {"schema_version": 1, "attempt_id": attempt_id, "result": result})

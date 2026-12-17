@@ -7,16 +7,13 @@ from dataclasses import asdict, replace
 
 from jsonschema import Draft202012Validator, ValidationError
 
+from omniassistant.contracts.messages import ToolCall
 from omniassistant.errors import EventLogError, ExecutionError, ToolError
 from omniassistant.events import RunEvents
-from omniassistant.models import (
-    ApprovalHandler,
-    ApprovalRequest,
-    ToolCall,
-    ToolContext,
-    ToolResult,
-)
+from omniassistant.permissions.protocol import ApprovalHandler, ApprovalRequest
+from omniassistant.permissions.service import ApprovalService, PermissionService
 from omniassistant.tools.base import ToolRegistry
+from omniassistant.tools.protocol import ToolContext, ToolResult
 
 
 def bound_result(result: ToolResult, max_bytes: int) -> ToolResult:
@@ -54,35 +51,14 @@ def bound_result(result: ToolResult, max_bytes: int) -> ToolResult:
 class ToolExecutor:
     def __init__(self, registry: ToolRegistry, approval: ApprovalHandler, events: RunEvents):
         self.registry = registry
-        self.approval = approval
+        self.policy = PermissionService()
+        self.approval = ApprovalService(approval, events)
         self.events = events
 
-    async def execute_batch(
-        self, calls: tuple[ToolCall, ...], context: ToolContext
-    ) -> list[ToolResult]:
-        results = []
-        for index, call in enumerate(calls):
-            try:
-                await asyncio.sleep(0)  # Cancellation boundary even for synchronous file work.
-                result = await self._execute(call, context)
-            except asyncio.CancelledError:
-                # Return a complete batch so the runtime can commit protocol-valid history.
-                for pending in calls[index:]:
-                    result = ToolResult(
-                        pending.call_id, "cancelled", {"message": "Run cancelled."}, "cancelled"
-                    )
-                    self._settle(result, context)
-                    results.append(result)
-                return results
-            result = bound_result(result, context.max_result_bytes)
-            self._settle(result, context)
-            results.append(result)
-        return results
-
-    def _settle(self, result: ToolResult, context: ToolContext):
+    def settle(self, result: ToolResult, context: ToolContext):
         self.events.emit("tool.finished", asdict(result), context.step_id)
 
-    async def _execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
+    async def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
         self.events.emit("tool.called", asdict(call), context.step_id)
         started = time.monotonic()
         try:
@@ -98,7 +74,12 @@ class ToolExecutor:
                 ) from error
             async with asyncio.timeout(context.timeout_s):
                 prepared = await tool.prepare(arguments, context)
-            if tool.requires_approval:
+            decision = self.policy.evaluate(tool.requires_approval)
+            if decision == "deny":
+                return ToolResult(
+                    call.call_id, "denied", {"message": "Denied by policy."}, "policy_denied"
+                )
+            if decision == "ask":
                 request = ApprovalRequest(
                     call.call_id,
                     call.name,
@@ -107,14 +88,7 @@ class ToolExecutor:
                     prepared.preview,
                     context.step_id,
                 )
-                self.events.emit("approval.requested", asdict(request), context.step_id)
-                approved = await self.approval.approve(request)
-                self.events.emit(
-                    "approval.resolved",
-                    {"call_id": call.call_id, "approved": approved},
-                    context.step_id,
-                )
-                if approved is not True:
+                if not await self.approval.approve(request):
                     return ToolResult(
                         call.call_id, "denied", {"message": "Approval denied."}, "approval_denied"
                     )

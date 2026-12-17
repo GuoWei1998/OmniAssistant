@@ -3,7 +3,8 @@
 import json
 from dataclasses import asdict, dataclass
 
-from omniassistant.models import Message, RunConfig
+from omniassistant.contracts.messages import Message
+from omniassistant.contracts.runs import RunConfig
 
 
 def estimate(value) -> int:

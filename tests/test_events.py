@@ -5,7 +5,7 @@ import stat
 import pytest
 
 from omniassistant.errors import EventLogError
-from omniassistant.events import JsonlEventSink
+from omniassistant.infrastructure.trace.jsonl import JsonlEventSink
 
 
 def test_log_is_private_even_with_permissive_umask(tmp_path):

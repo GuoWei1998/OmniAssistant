@@ -7,11 +7,13 @@ import httpx
 import pytest
 from helpers import Approval, FakeProvider, MemorySink, call, response
 
-from omniassistant.adapters.agent_env import AgentEnvWorkspace, transfer_paths
+from omniassistant.bootstrap import build_engine
+from omniassistant.contracts.requests import TaskIntent
+from omniassistant.contracts.runs import RunConfig
 from omniassistant.errors import ExecutionError
 from omniassistant.events import RunEvents
-from omniassistant.models import RunConfig, Session
-from omniassistant.runtime import AgentRuntime
+from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, transfer_paths
+from omniassistant.sessions.transcript import Session
 from omniassistant.tools import coding_tools
 
 SANDBOX = "1" * 32
@@ -137,13 +139,15 @@ def test_run_reads_writes_searches_and_runs_in_same_workspace(tmp_path):
                     client=client,
                 )
 
-            runtime = AgentRuntime(
+            runtime = build_engine(
                 provider,
                 coding_tools(),
                 approvals,
                 execution_factory=factory,
             )
-            return await runtime.run(Session(tmp_path), "Edit the test file", RunConfig())
+            return await runtime.submit(
+                Session(tmp_path), TaskIntent("Edit the test file", RunConfig())
+            )
 
     result = asyncio.run(scenario())
     assert (result.status, result.stop_reason) == ("completed", "stop"), result.error
@@ -180,7 +184,7 @@ def test_worker_start_failure_allows_another_client_in_same_sandbox(tmp_path):
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            runtime = AgentRuntime(
+            runtime = build_engine(
                 FakeProvider(
                     response(call("execute_command", {"argv": ["curl", "https://example.org"]})),
                     retry,
@@ -196,7 +200,9 @@ def test_worker_start_failure_allows_another_client_in_same_sandbox(tmp_path):
                     client=client,
                 ),
             )
-            return await runtime.run(Session(tmp_path), "Fetch the page", RunConfig())
+            return await runtime.submit(
+                Session(tmp_path), TaskIntent("Fetch the page", RunConfig())
+            )
 
     result = asyncio.run(scenario())
     assert result.status == "completed", result.error
@@ -212,7 +218,7 @@ def test_uncertain_command_or_cleanup_fails_run(tmp_path, result_code):
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(api.reply)) as client:
-            runtime = AgentRuntime(
+            runtime = build_engine(
                 FakeProvider(
                     response(call("execute_command", {"argv": ["noop"]})), response(text="Done.")
                 ),
@@ -226,7 +232,7 @@ def test_uncertain_command_or_cleanup_fails_run(tmp_path, result_code):
                     client=client,
                 ),
             )
-            return await runtime.run(Session(tmp_path), "Run a command", RunConfig())
+            return await runtime.submit(Session(tmp_path), TaskIntent("Run a command", RunConfig()))
 
     result = asyncio.run(scenario())
     assert (result.status, result.stop_reason) == ("failed", result_code)
@@ -241,7 +247,7 @@ def test_denied_command_never_creates_sandbox(tmp_path):
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(api.reply)) as client:
-            runtime = AgentRuntime(
+            runtime = build_engine(
                 FakeProvider(
                     response(call("execute_command", {"argv": ["noop"]})), response(text="Denied.")
                 ),
@@ -255,7 +261,9 @@ def test_denied_command_never_creates_sandbox(tmp_path):
                     client=client,
                 ),
             )
-            return await runtime.run(Session(tmp_path), "Do not execute", RunConfig())
+            return await runtime.submit(
+                Session(tmp_path), TaskIntent("Do not execute", RunConfig())
+            )
 
     assert asyncio.run(scenario()).status == "completed"
     assert api.requests == []
@@ -315,7 +323,7 @@ def test_worker_deadline_is_a_tool_timeout_with_confirmed_exit(tmp_path):
                 assert json.loads(request.messages[-1].content)["status"] == "timeout"
                 return response(text="Timed out.")
 
-            runtime = AgentRuntime(
+            runtime = build_engine(
                 FakeProvider(response(call("execute_command", {"argv": ["noop"]})), finish),
                 coding_tools(),
                 Approval(),
@@ -327,7 +335,7 @@ def test_worker_deadline_is_a_tool_timeout_with_confirmed_exit(tmp_path):
                     client=client,
                 ),
             )
-            return await runtime.run(Session(tmp_path), "Run a command", RunConfig())
+            return await runtime.submit(Session(tmp_path), TaskIntent("Run a command", RunConfig()))
 
     assert asyncio.run(scenario()).status == "completed"
     assert ("DELETE", "worker.example", f"/execs/{JOB}") not in api.requests
@@ -341,7 +349,7 @@ def test_unavailable_manager_cannot_trigger_local_command(tmp_path):
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(offline)) as client:
-            runtime = AgentRuntime(
+            runtime = build_engine(
                 FakeProvider(response(call("execute_command", {"argv": ["touch", str(target)]}))),
                 coding_tools(),
                 Approval(),
@@ -352,7 +360,7 @@ def test_unavailable_manager_cannot_trigger_local_command(tmp_path):
                     client=client,
                 ),
             )
-            return await runtime.run(Session(tmp_path), "Run a command", RunConfig())
+            return await runtime.submit(Session(tmp_path), TaskIntent("Run a command", RunConfig()))
 
     result = asyncio.run(scenario())
     assert (result.status, result.stop_reason) == ("failed", "sandbox_startup")
@@ -372,7 +380,7 @@ def test_export_confirms_missing_file_or_reports_infrastructure_error(tmp_path, 
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(api.reply)) as client:
-            runtime = AgentRuntime(
+            runtime = build_engine(
                 FakeProvider(
                     response(call("read_file", {"path": "absent"})), response(text="Done")
                 ),
@@ -387,7 +395,7 @@ def test_export_confirms_missing_file_or_reports_infrastructure_error(tmp_path, 
                     client=client,
                 ),
             )
-            return await runtime.run(Session(tmp_path), "Provide file", RunConfig())
+            return await runtime.submit(Session(tmp_path), TaskIntent("Provide file", RunConfig()))
 
     result = asyncio.run(scenario())
     assert result.status == "failed"

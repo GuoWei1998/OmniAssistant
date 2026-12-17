@@ -4,9 +4,10 @@ import asyncio
 import os
 import signal
 
+from omniassistant.contracts.messages import ToolSchema
 from omniassistant.errors import ToolError
-from omniassistant.models import ToolContext, ToolOutput, ToolSchema
 from omniassistant.tools.base import PreparedOperation, Tool, parameters
+from omniassistant.tools.protocol import ToolContext, ToolOutput
 from omniassistant.tools.workspace import remote_path, resolve_path
 
 ENVIRONMENT_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")

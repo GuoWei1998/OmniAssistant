@@ -7,10 +7,12 @@ from uuid import uuid4
 import pytest
 from helpers import Approval
 
+from omniassistant.bootstrap import build_engine
 from omniassistant.config import Settings
-from omniassistant.models import RunConfig, Session
-from omniassistant.providers.deepseek import DeepSeekProvider
-from omniassistant.runtime import AgentRuntime
+from omniassistant.contracts.requests import TaskIntent
+from omniassistant.contracts.runs import RunConfig
+from omniassistant.services.api.deepseek import DeepSeekProvider
+from omniassistant.sessions.transcript import Session
 from omniassistant.tools.base import ToolRegistry
 from omniassistant.tools.files import ReadFile
 
@@ -33,13 +35,15 @@ def test_deepseek_reads_a_real_file(tmp_path, thinking):
         )
         observed = []
         try:
-            result = await AgentRuntime(
+            result = await build_engine(
                 provider, registry, Approval(False), observer=observed.append
-            ).run(
+            ).submit(
                 Session(tmp_path),
-                "Use read_file to read verification.txt and reply with its exact "
-                "contents. Do not guess.",
-                RunConfig(model=settings.model, max_steps=4),
+                TaskIntent(
+                    "Use read_file to read verification.txt and reply with its exact "
+                    "contents. Do not guess.",
+                    RunConfig(model=settings.model, max_steps=4),
+                ),
             )
         finally:
             await provider.aclose()

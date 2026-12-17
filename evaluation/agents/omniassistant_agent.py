@@ -9,11 +9,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from omniassistant import __version__
+from omniassistant.bootstrap import build_engine
 from omniassistant.config import Settings
-from omniassistant.events import JsonlEventSink
-from omniassistant.models import RunConfig, Session
-from omniassistant.providers.deepseek import DeepSeekProvider
-from omniassistant.runtime import AgentRuntime
+from omniassistant.contracts.requests import TaskIntent
+from omniassistant.contracts.runs import RunConfig
+from omniassistant.infrastructure.trace.jsonl import JsonlEventSink
+from omniassistant.services.api.deepseek import DeepSeekProvider
+from omniassistant.sessions.transcript import Session
 from omniassistant.tools.base import ToolRegistry
 from omniassistant.tools.command import ExecuteCommand
 from omniassistant.tools.files import ReadFile, SearchCode, WriteFile
@@ -100,7 +102,7 @@ async def main():
         registry.register(tool)
     try:
         archive = Path(os.environ["OMNI_EVAL_LOG_DIR"])
-        runtime = AgentRuntime(
+        runtime = build_engine(
             provider,
             registry,
             BenchmarkApproval(),
@@ -113,8 +115,9 @@ async def main():
             "Commands run in a disposable, network-isolated Docker container.\n\n"
             + sys.stdin.read()
         )
-        result = await runtime.run(
-            Session(Path.cwd()), task, RunConfig(model=settings.model, **settings.context_options())
+        result = await runtime.submit(
+            Session(Path.cwd()),
+            TaskIntent(task, RunConfig(model=settings.model, **settings.context_options())),
         )
         print(f"{result.run_id} {result.status} {result.stop_reason}", flush=True)
         # A budget-limited agent may still have produced a valid partial patch.

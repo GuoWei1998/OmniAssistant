@@ -4,8 +4,14 @@ import json
 
 import pytest
 
-from omniassistant.worker.main import Job
-from omniassistant.worker.protocol import public_event, redact, run_lock, save, verify_snapshot
+from omniassistant.entrypoints.web_worker import Job
+from omniassistant.infrastructure.transport.worker_protocol import (
+    public_event,
+    redact,
+    run_lock,
+    save,
+    verify_snapshot,
+)
 
 
 def test_snapshot_byte_integrity(tmp_path):

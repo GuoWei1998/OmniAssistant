@@ -32,10 +32,10 @@ flowchart LR
 | 网页怎样提交任务、恢复消息和展示审批？ | [WorkspaceChat.tsx](../frontend/src/WorkspaceChat.tsx)、[api.ts](../frontend/src/api.ts) |
 | 谁可以读取快照和下载产物？ | [FilesApi.java](../backend/src/main/java/com/omniassistant/FilesApi.java) |
 | Run 的状态、事务、队列和重放由谁管理？ | [Runs.java](../backend/src/main/java/com/omniassistant/Runs.java)、[Messaging.java](../backend/src/main/java/com/omniassistant/Messaging.java)、[WorkApi.java](../backend/src/main/java/com/omniassistant/WorkApi.java) |
-| 网页任务如何进入模型循环？ | [worker/main.py](../src/omniassistant/worker/main.py) → [runtime.py](../src/omniassistant/runtime.py) |
-| 上下文和恢复记录在哪里？ | [context/](../src/omniassistant/context/)、[session_store.py](../src/omniassistant/session_store.py) |
+| 网页任务如何进入模型循环？ | [Web Worker](../src/omniassistant/entrypoints/web_worker.py) → [QueryEngine](../src/omniassistant/runtime/query_engine.py) |
+| 上下文和恢复记录在哪里？ | [context/](../src/omniassistant/context/)、[JournalRepository](../src/omniassistant/infrastructure/persistence/journal.py) |
 | 谁负责沙箱生命周期？ | [agent_env.py](../src/omniassistant/adapters/agent_env.py) |
-| CLI 从哪里选择本地执行？ | [cli.py](../src/omniassistant/cli.py) |
+| CLI 从哪里选择本地执行？ | [cli.py](../src/omniassistant/entrypoints/cli.py) |
 
 ## 数据与部署边界
 

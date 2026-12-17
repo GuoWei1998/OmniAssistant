@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 dependencies = ["httpx>=0.28,<1", "jsonschema>=4.23,<5", "python-dotenv>=1,<2"]
 
 [project.scripts]
-omniassistant = "omniassistant.cli:main"
+omniassistant = "omniassistant.entrypoints.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/omniassistant"]

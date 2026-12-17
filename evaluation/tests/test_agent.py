@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from evaluation.agents import omniassistant_agent as adapter
-from omniassistant.models import Message, ModelCapabilities, ModelResponse, ToolCall
+from omniassistant.contracts.messages import Message, ModelCapabilities, ModelResponse, ToolCall
 
 
 def test_builtin_adapter_runs_real_loop_and_archives_log(tmp_path, monkeypatch):

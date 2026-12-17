@@ -4,16 +4,21 @@ import argparse
 import asyncio
 import json
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from omniassistant import __version__
-from omniassistant.adapters.agent_env import AgentEnvWorkspace, http_base, transfer_paths
+from omniassistant.application import execute
+from omniassistant.bootstrap import build_engine
+from omniassistant.commands.dispatcher import COMMANDS, CommandAction, dispatch
 from omniassistant.config import Settings
-from omniassistant.models import ApprovalRequest, RunConfig, RunResult, Session
-from omniassistant.providers.deepseek import DeepSeekProvider
-from omniassistant.runtime import AgentRuntime
-from omniassistant.session_store import INTERRUPTED, SessionStore
+from omniassistant.contracts.runs import RunConfig, RunResult
+from omniassistant.infrastructure.persistence.journal import JournalRepository
+from omniassistant.permissions.protocol import ApprovalRequest
+from omniassistant.services.api.deepseek import DeepSeekProvider
+from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, http_base, transfer_paths
+from omniassistant.sessions.service import INTERRUPTED
+from omniassistant.sessions.transcript import Session
 from omniassistant.tools import coding_tools
 
 EXIT_CODES = {"completed": 0, "failed": 1, "limited": 2, "cancelled": 130}
@@ -101,7 +106,7 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         tool_timeout_s=arguments.tool_timeout,
         max_output_tokens=arguments.max_output_tokens,
     )
-    store = SessionStore(arguments.workspace / ".omniassistant/sessions")
+    store = JournalRepository(arguments.workspace / ".omniassistant/sessions")
     session = (
         store.load(arguments.workspace, arguments.resume)
         if arguments.resume
@@ -142,7 +147,7 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         context_window=settings.context_window,
         thinking=settings.thinking,
     )
-    runtime = AgentRuntime(
+    runtime = build_engine(
         provider,
         coding_tools(),
         TerminalApproval(),
@@ -151,49 +156,54 @@ async def run_cli(arguments: argparse.Namespace) -> int:
     )
     try:
         runtime.context(session, config, mode)
-        # 单次任务模式
-        if arguments.task:
-            result = await runtime.run(session, arguments.task, config)
-            show_result(result, arguments.json)
-            return EXIT_CODES[result.status]
-        print("OmniAssistant — /context, /compact [focus], /new, /exit.", file=sys.stderr)
-        # 交互会话模式
+        if not arguments.task:
+            print("OmniAssistant — /help for commands.", file=sys.stderr)
         exit_code = 0
         while True:
             try:
-                task = (await read_line("\nYou> ")).strip()
+                task = arguments.task or (await read_line("\nYou> ")).strip()
             except EOFError:
                 return exit_code
-            if task == "/exit":
-                return exit_code
-            if task == "/new":
-                session = Session(arguments.workspace)
-                runtime.context(session, config, mode)
-                continue
             if not task:
                 continue
-            if not session.usable:
-                print("Use /new: this session has an unknown outcome.", file=sys.stderr)
+            try:
+                intent = dispatch(task, config)
+                if isinstance(intent, CommandAction):
+                    match intent.name:
+                        case "exit":
+                            return exit_code
+                        case "new":
+                            session = Session(arguments.workspace)
+                        case "resume":
+                            session = store.load(arguments.workspace, intent.argument or "last")
+                        case "context":
+                            report = runtime.context(session, config, mode)
+                            value = report.report(
+                                session.history, runtime.registry.schemas(), config
+                            )
+                            print(json.dumps(value, indent=2), file=sys.stderr)
+                        case "status":
+                            value = runtime.state.select(asdict)
+                            value.update(session_id=session.session_id, usable=session.usable)
+                            print(json.dumps(value), file=sys.stderr)
+                        case "help":
+                            print(", ".join([*COMMANDS, "/compact"]), file=sys.stderr)
+                        case "config":
+                            print(json.dumps(asdict(config)), file=sys.stderr)
+                        case "permissions":
+                            print("File writes and commands require approval.", file=sys.stderr)
+                    if arguments.task:
+                        return exit_code
+                    continue
+                result = await execute(runtime, session, intent)
+            except (ValueError, OSError) as error:
+                if arguments.task:
+                    raise
+                print(str(error), file=sys.stderr)
                 continue
-            if task == "/context":
-                manager = runtime.context(session, config, mode)
-                print(
-                    json.dumps(
-                        manager.report(session.history, runtime.registry.schemas(), config),
-                        indent=2,
-                    ),
-                    file=sys.stderr,
-                )
-                continue
-            command = task.split(maxsplit=1)
-            if command[0] == "/compact":
-                focus = command[1] if len(command) > 1 else ""
-                result = await runtime.run(session, "", config, compact_focus=focus)
-            else:
-                result = await runtime.run(session, task, config)
             show_result(result, arguments.json)
             exit_code = EXIT_CODES[result.status]
-            if result.status == "cancelled":
+            if arguments.task or result.status == "cancelled":
                 return exit_code
     finally:
         await provider.aclose()

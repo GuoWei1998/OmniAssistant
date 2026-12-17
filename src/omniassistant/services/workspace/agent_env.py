@@ -14,9 +14,9 @@ from urllib.parse import quote
 
 import httpx
 
+from omniassistant.contracts.workspace import CommandOutput
 from omniassistant.errors import ExecutionError, ToolError
 from omniassistant.events import RunEvents
-from omniassistant.execution import CommandOutput
 from omniassistant.tools.workspace import SKIP_DIRECTORIES, read_bytes, remote_path, resolve_path
 
 FILE_LIMIT = 16 << 20

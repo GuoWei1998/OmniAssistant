@@ -9,8 +9,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
-from omniassistant.errors import ModelError
-from omniassistant.models import (
+from omniassistant.contracts.messages import (
     Message,
     ModelCapabilities,
     ModelRequest,
@@ -18,6 +17,7 @@ from omniassistant.models import (
     ToolCall,
     Usage,
 )
+from omniassistant.errors import ModelError
 
 
 def wire_message(message: Message) -> dict:

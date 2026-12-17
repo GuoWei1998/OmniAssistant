@@ -198,7 +198,10 @@ def test_web_task_approval_export_and_replay(tmp_path):
     }
     log = (tmp_path / "worker.log").open("w")
     proc = subprocess.Popen(
-        [sys.executable, "-m", "omniassistant.worker.main"], env=env, stdout=log, stderr=log
+        [sys.executable, "-m", "omniassistant.entrypoints.web_worker"],
+        env=env,
+        stdout=log,
+        stderr=log,
     )
     try:
         with httpx.Client(
@@ -386,7 +389,10 @@ def test_web_task_approval_export_and_replay(tmp_path):
             proc.wait(timeout=10)
             hold.clear()
             proc = subprocess.Popen(
-                [sys.executable, "-m", "omniassistant.worker.main"], env=env, stdout=log, stderr=log
+                [sys.executable, "-m", "omniassistant.entrypoints.web_worker"],
+                env=env,
+                stdout=log,
+                stderr=log,
             )
             wait_for(lambda d: d.get("status") == "interrupted")
             assert writes.count(b"fixed") == 2

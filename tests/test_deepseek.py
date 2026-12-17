@@ -5,10 +5,13 @@ import httpx
 import pytest
 from helpers import Approval
 
+from omniassistant.bootstrap import build_engine
+from omniassistant.contracts.messages import Message, ModelRequest
+from omniassistant.contracts.requests import TaskIntent
+from omniassistant.contracts.runs import RunConfig
 from omniassistant.errors import ModelError
-from omniassistant.models import Message, ModelRequest, RunConfig, Session
-from omniassistant.providers.deepseek import DeepSeekProvider, retry_delay
-from omniassistant.runtime import AgentRuntime
+from omniassistant.services.api.deepseek import DeepSeekProvider, retry_delay
+from omniassistant.sessions.transcript import Session
 from omniassistant.tools import coding_tools
 
 
@@ -62,8 +65,8 @@ def test_real_adapter_tool_round_trip_with_mock_http(tmp_path):
             provider = DeepSeekProvider(
                 "test-key", "https://api.deepseek.com/v1", client=client, thinking=True
             )
-            result = await AgentRuntime(provider, coding_tools(), Approval()).run(
-                Session(tmp_path), "Read hello.txt", RunConfig()
+            result = await build_engine(provider, coding_tools(), Approval()).submit(
+                Session(tmp_path), TaskIntent("Read hello.txt", RunConfig())
             )
         assert result.status == "completed"
         assert result.usage.input == 200

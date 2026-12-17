@@ -1,6 +1,6 @@
 import json
 
-from omniassistant.models import Message, ModelCapabilities, ModelResponse, ToolCall
+from omniassistant.contracts.messages import Message, ModelCapabilities, ModelResponse, ToolCall
 
 
 class FakeProvider:

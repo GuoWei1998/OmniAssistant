@@ -5,7 +5,8 @@ from dataclasses import dataclass
 
 from jsonschema import Draft202012Validator
 
-from omniassistant.models import ToolContext, ToolOutput, ToolSchema
+from omniassistant.contracts.messages import ToolSchema
+from omniassistant.tools.protocol import ToolContext, ToolOutput
 
 
 @dataclass(frozen=True)

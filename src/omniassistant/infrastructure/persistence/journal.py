@@ -4,20 +4,18 @@ import fcntl
 import json
 import os
 import re
-from dataclasses import asdict
 from pathlib import Path
 
+from omniassistant.contracts.messages import Message, ToolCall, Usage
 from omniassistant.errors import EventLogError
-from omniassistant.models import Message, Session, ToolCall, Usage
-
-INTERRUPTED = "上次执行异常中断，工作区可能已被修改，请先检查状态。"
+from omniassistant.sessions.transcript import Session
 
 
 def decode_message(raw: dict) -> Message:
     return Message(**{**raw, "tool_calls": tuple(ToolCall(**c) for c in raw["tool_calls"])})
 
 
-class SessionStore:
+class JournalRepository:
     def __init__(self, directory: Path):
         self.directory = directory
 
@@ -46,7 +44,10 @@ class SessionStore:
             raise EventLogError("Cannot open session journal.") from error
 
     def append(self, session_id: str, kind: str, **fields):
-        record = json.dumps(dict(type=kind, **fields), ensure_ascii=False).encode() + b"\n"
+        record = (
+            json.dumps(dict(schema_version=1, type=kind, **fields), ensure_ascii=False).encode()
+            + b"\n"
+        )
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             fd = os.open(self.path(session_id), os.O_APPEND | os.O_WRONLY | os.O_CREAT, 0o600)
@@ -56,17 +57,6 @@ class SessionStore:
                 os.fsync(stream.fileno())
         except OSError as error:
             raise EventLogError("Cannot commit session journal.") from error
-
-    def start(self, session: Session, run_id: str, additions: list[Message]):
-        # A programmatic caller can supply an initial conversation.
-        initial = [] if session.journal_size else session.history
-        self.append(
-            session.session_id,
-            "started",
-            run_id=run_id,
-            model=session.model,
-            messages=[asdict(m) for m in [*initial, *additions]],
-        )
 
     def load(self, workspace: Path, selector: str) -> Session:
         if selector == "last":
@@ -90,14 +80,17 @@ class SessionStore:
                     session.interrupted = True
                     break
                 try:
-                    self._apply(session, json.loads(line))
+                    record = json.loads(line)
+                    if record.get("schema_version") != 1:
+                        raise ValueError("Unsupported journal version. Run the offline migration.")
+                    self.apply(session, record)
                 except (KeyError, IndexError, TypeError, ValueError) as error:
-                    raise ValueError(f"Invalid session journal: {path.name}") from error
+                    raise ValueError(f"Invalid session journal {path.name}: {error}") from error
             session.journal_size = os.fstat(stream.fileno()).st_size
         return session
 
     @staticmethod
-    def _apply(session, record):
+    def apply(session, record):
         kind = record["type"]
         if kind == "started":
             session.model = record["model"]

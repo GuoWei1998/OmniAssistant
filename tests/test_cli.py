@@ -6,8 +6,9 @@ import sys
 
 import pytest
 
-from omniassistant.cli import TerminalApproval
-from omniassistant.models import ApprovalRequest, RunConfig
+from omniassistant.contracts.runs import RunConfig
+from omniassistant.entrypoints.cli import TerminalApproval
+from omniassistant.permissions.protocol import ApprovalRequest
 
 
 def test_help_and_version_without_credentials():
@@ -58,9 +59,9 @@ def test_missing_key_is_a_configuration_error(tmp_path):
 def test_cli_exit_codes_and_noninteractive_write_denial(tmp_path, mode, exit_code, status):
     program = """
 import json,sys
-import omniassistant.cli as cli
+import omniassistant.entrypoints.cli as cli
 from omniassistant.errors import ModelError
-from omniassistant.models import Message,ModelCapabilities,ModelResponse,ToolCall
+from omniassistant.contracts.messages import Message, ModelCapabilities, ModelResponse, ToolCall
 mode=sys.argv.pop(1)
 class Provider:
     def capabilities(self, model):
@@ -113,8 +114,8 @@ def test_noninteractive_approval_is_denied(monkeypatch):
 def test_sigint_returns_cancelled_json_and_exit_code(tmp_path):
     program = """
 import asyncio, sys
-import omniassistant.cli as cli
-from omniassistant.models import ModelCapabilities
+import omniassistant.entrypoints.cli as cli
+from omniassistant.contracts.messages import ModelCapabilities
 class SlowProvider:
     def capabilities(self, model):
         return ModelCapabilities(True, 1000000)

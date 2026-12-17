@@ -5,17 +5,22 @@ import sys
 import pytest
 from helpers import Approval, FakeProvider, MemorySink, call, response
 
+from omniassistant.bootstrap import build_engine
+from omniassistant.contracts.messages import Usage
+from omniassistant.contracts.requests import TaskIntent
+from omniassistant.contracts.runs import RunConfig
 from omniassistant.errors import EventLogError, ModelError
-from omniassistant.models import RunConfig, Session, Usage
-from omniassistant.runtime import AgentRuntime
+from omniassistant.sessions.transcript import Session
 from omniassistant.tools import coding_tools
 
 
 def run(tmp_path, provider, *, config=None, approval=None, sink_factory=None):
     session = Session(tmp_path)
     options = {"sink_factory": sink_factory} if sink_factory else {}
-    runtime = AgentRuntime(provider, coding_tools(), approval or Approval(), **options)
-    result = asyncio.run(runtime.run(session, "Fix the bug and run tests.", config or RunConfig()))
+    runtime = build_engine(provider, coding_tools(), approval or Approval(), **options)
+    result = asyncio.run(
+        runtime.submit(session, TaskIntent("Fix the bug and run tests.", config or RunConfig()))
+    )
     return result, session
 
 
@@ -130,8 +135,8 @@ def test_context_budget_fails_before_network_call(tmp_path):
 def test_retry_preserves_request_and_does_not_repeat_tools(tmp_path):
     async def scenario():
         provider = FakeProvider(ModelError("busy", "Busy", retryable=True), response(text="Done"))
-        runtime = AgentRuntime(provider, coding_tools(), Approval())
-        result = await runtime.run(Session(tmp_path), "Hello", RunConfig())
+        runtime = build_engine(provider, coding_tools(), Approval())
+        result = await runtime.submit(Session(tmp_path), TaskIntent("Hello", RunConfig()))
         assert result.status == "completed"
         assert len(provider.requests) == 2
         assert provider.requests[0] is provider.requests[1]
@@ -174,10 +179,10 @@ def test_logging_failure_prevents_tool_side_effect(tmp_path):
 def test_session_keeps_complete_history_across_runs(tmp_path):
     async def scenario():
         provider = FakeProvider(response(text="First answer"), response(text="Second answer"))
-        runtime = AgentRuntime(provider, coding_tools(), Approval())
+        runtime = build_engine(provider, coding_tools(), Approval())
         session = Session(tmp_path)
-        await runtime.run(session, "First task", RunConfig())
-        await runtime.run(session, "Second task", RunConfig())
+        await runtime.submit(session, TaskIntent("First task", RunConfig()))
+        await runtime.submit(session, TaskIntent("Second task", RunConfig()))
         assert [message.content for message in provider.requests[1].messages[1:]] == [
             "First task",
             "First answer",
@@ -202,9 +207,9 @@ def test_cancel_during_approval_settles_whole_batch(tmp_path):
                 call("write_file", {"path": "b", "content": "b"}, "b"),
             )
         )
-        runtime = AgentRuntime(provider, coding_tools(), WaitingApproval())
+        runtime = build_engine(provider, coding_tools(), WaitingApproval())
         session = Session(tmp_path)
-        task = asyncio.create_task(runtime.run(session, "Write files", RunConfig()))
+        task = asyncio.create_task(runtime.submit(session, TaskIntent("Write files", RunConfig())))
         await asyncio.wait_for(entered.wait(), 2)
         task.cancel()
         result = await task

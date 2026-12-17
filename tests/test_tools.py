@@ -6,15 +6,18 @@ import pytest
 from helpers import Approval, MemorySink, call
 
 from omniassistant.events import RunEvents
-from omniassistant.models import ToolContext
 from omniassistant.tools import coding_tools
 from omniassistant.tools.executor import ToolExecutor
+from omniassistant.tools.protocol import ToolContext
+from omniassistant.tools.scheduler import ToolScheduler
 from omniassistant.tools.workspace import content_hash
 
 
 def execute(tmp_path, *calls, approval=None, timeout=2, max_result_bytes=20480):
     sink = MemorySink()
-    executor = ToolExecutor(coding_tools(), approval or Approval(), RunEvents(sink, "s", "r"))
+    executor = ToolScheduler(
+        ToolExecutor(coding_tools(), approval or Approval(), RunEvents(sink, "s", "r"))
+    )
     context = ToolContext(tmp_path, "s", "r", 1, timeout, max_result_bytes=max_result_bytes)
     return asyncio.run(executor.execute_batch(calls, context)), sink.events
 
@@ -205,7 +208,9 @@ def test_timeout_kills_child_process(tmp_path):
 def test_command_cancel_stops_current_and_remaining_calls(tmp_path):
     async def scenario():
         sink = MemorySink()
-        executor = ToolExecutor(coding_tools(), Approval(), RunEvents(sink, "s", "r"))
+        executor = ToolScheduler(
+            ToolExecutor(coding_tools(), Approval(), RunEvents(sink, "s", "r"))
+        )
         context = ToolContext(tmp_path, "s", "r", 1, 30)
         calls = (
             call(

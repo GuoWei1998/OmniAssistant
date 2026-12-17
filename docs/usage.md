@@ -31,7 +31,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml up -d --build --no-d
 
 ## 2. 调度机制
 
-CLI 在启动时组装 `execution_factory`（`src/omniassistant/cli.py`），Runtime 只接收工作区工厂：
+CLI 在启动时组装 `execution_factory`（`src/omniassistant/entrypoints/cli.py`），Runtime 只接收工作区工厂：
 
 ```python
 # cli.py 中的分派逻辑（简化）

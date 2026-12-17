@@ -6,9 +6,10 @@ import os
 import tempfile
 from pathlib import Path
 
+from omniassistant.contracts.messages import ToolSchema
 from omniassistant.errors import ToolError
-from omniassistant.models import ToolContext, ToolOutput, ToolSchema
 from omniassistant.tools.base import PreparedOperation, Tool, parameters
+from omniassistant.tools.protocol import ToolContext, ToolOutput
 from omniassistant.tools.workspace import (
     SKIP_DIRECTORIES,
     content_hash,
