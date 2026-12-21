@@ -1,0 +1,130 @@
+# 接口契约
+
+本页描述代码基线中的实际格式。HTTP 以 /api/v1 为公共前缀，内部 Worker HTTP 以 /internal 为前缀。API 列表来自控制器，字段和校验以对应类为依据。
+
+## 公共 HTTP
+
+JSON 响应由 ApiResponses 包为 {"code":"OK","message":"","data":...}。ResponseStatusException 返回相应状态和同形错误体。Spring Security 的 401/403、SSE、文件下载和其他异常不保证同一 JSON 封装。
+
+公共资源接口使用 Bearer access token，除注册、登录和刷新。注册返回账号 ID，登录与刷新返回 access_token/refresh_token。
+
+| 方法与相对路径 | 输入或结果 |
+| --- | --- |
+| POST /auth/register | username、password；密码 10–72 字节范围校验 |
+| POST /auth/login | username、password；用户名按原值匹配，单用户名一分钟超过 20 次返回 429 |
+| POST /auth/refresh、/auth/logout | refresh_token |
+| GET /auth/me | id、username、role、daily_token_limit、auto_approve |
+| PUT /auth/me/auto-approve | {"enabled":true}；返回 auto_approve |
+| GET /models | 启用的模型配置 |
+| GET、POST /workspaces | 列表或 {"name":"项目"} 创建 |
+| POST /workspaces/default | 个人默认 workspace |
+| DELETE /workspaces/{id} | 归档 workspace |
+| POST /workspaces/{id}/snapshots | multipart files[] 与 paths JSON 字符串，一一对应 |
+| GET /workspaces/{id}/snapshots | 快照列表 |
+| POST /workspaces/{id}/snapshots/merge | 快照 ID 数组，后出现的同路径文件优先 |
+| POST /sessions | workspace_id、可选 model_id/title |
+| POST /sessions/start | 首次 task、workspace_id、model_id、snapshot_id、export_paths；需 Idempotency-Key |
+| GET /sessions | offset、q、workspace；最多 100 条 |
+| GET /sessions/{id} | offset；返回 session 与最多 250 条 messages |
+| PATCH /sessions/{id} | 修改 title |
+| DELETE /sessions/{id} | 归档会话，活动 Run 时受限 |
+| POST /sessions/{id}/runs | task、snapshot_id、export_paths；需 Idempotency-Key |
+| POST /sessions/{id}/compact | focus、snapshot_id；需 Idempotency-Key |
+| GET /sessions/{id}/runs | 历史 Run 列表 |
+| GET /runs/{id} | 状态、结果、审批和产物等 |
+| POST /runs/{id}/cancel | 请求取消 |
+| POST /runs/{id}/approvals/{approval} | {"approved":true或false} |
+| GET /runs/{id}/events | SSE，Last-Event-ID 默认 0 |
+| GET /runs/{run}/artifacts/{artifact} | 按用户授权下载二进制文件 |
+| GET /usage/summary | 当前用户的聚合用量 |
+
+管理员提供 GET /admin/overview、/admin/users、/admin/runs、/admin/runs/{id}、/admin/models，PATCH /admin/users/{id}，POST /admin/runs/{id}/cancel，PUT /admin/models/{id}。具体可编辑字段见 [Admin.java](../../backend/src/main/java/com/omniassistant/Admin.java)。
+
+### 创建任务示例
+
+```http
+POST /api/v1/sessions/start
+Authorization: Bearer <access-token>
+Idempotency-Key: <稳定请求键>
+Content-Type: application/json
+
+{"workspace_id":"<个人或项目ID>","model_id":"deepseek-flash","task":"修改 sample.txt 并确认","snapshot_id":"<附件快照ID>","export_paths":[]}
+```
+
+成功数据为 {"session_id":"...","run":{"run_id":"..."}}。已有会话提交返回 {"run_id":"..."}。重复同键同参数返回原结果，同键换参数返回 409。snapshot_id 为空时继承当前会话版本，尚无文件时使用空输入。
+
+快照 manifest 为 [{"path":"sample.txt","size":9,"sha256":"<完整指纹>"}]。传输每次最多 64 个文件，单文件 16 MiB，总量 64 MiB。路径是受限的工作区相对路径。快照合并入口最多接受 65 个来源，最终内容仍受文件数和大小限制。
+
+## 内部 HTTP 与 MQ
+
+内部 HTTP 使用 X-Worker-Token，不返回公共 API 包装体。
+
+| 路径 | 输入与作用 |
+| --- | --- |
+| POST /internal/runs/{id}/claim | attempt_id、worker_id；返回 granted、run_id、session_id、kind、task、snapshot_id、manifest、config、exports |
+| POST /internal/runs/{id}/control | attempt_id、可选 sandbox_id；返回 allowed、cancelled，并续租 |
+| GET /internal/runs/{id}/approvals/{a}?attempt=... | 审批状态；未落库可返回 pending |
+| POST /internal/heartbeat | 更新 Worker 心跳 |
+| GET /internal/expired | 返回过期租约 Run，供清理和对账 |
+
+RabbitMQ 队列均使用 agent.run. 前缀。默认 exchange 按队列名路由，持久化消息及 publisher confirms，Worker prefetch 为 1。
+
+| 队列后缀 | 方向 | 主要字段 |
+| --- | --- | --- |
+| dispatch | Backend → Worker | version=1、run_id |
+| event | Worker → Backend | run_id、attempt_id、number、type、data |
+| approval | Worker → Backend | run_id、attempt_id、approval_id、step、tool、call_id、preview、deadline |
+| result | Worker → Backend | run_id、attempt_id、status、stop_reason、steps、usage、final_text、error、artifacts、removed_paths、context_report、last_number |
+| dlq | 错误投递 → Backend | 原消息及 RabbitMQ 死信元数据 |
+
+number 是每个 Run 的公开 Worker 事件序号，last_number 指定终态前必须接收的最后编号。它与 SSE seq、私有 Trace seq 分开计算。当前 claim、event、approval、result 没有统一版本字段校验，dispatch 的 version 也未被 Worker 强制验证。
+
+## 三种事件
+
+| 类型 | 格式和接收方 | 恢复方式 |
+| --- | --- | --- |
+| 私有 Trace | schema_version=1、seq、timestamp、session_id、run_id、step_id、type、data | events.jsonl，包含模型请求和响应等私有资料 |
+| Worker 公开投影 | 仅投影 step、tool 和 context 部分事件；附 step | MQ number 去重，来自 Trace 的持久化重放 |
+| 浏览器 SSE | version=1、run_id、seq、type、data，id 为 seq | 按 Last-Event-ID 从 Redis 或 PG 补读 |
+
+公开投影限制 argv/path/cwd/pattern 的长度，对 stdout/stderr 截断和基础脱敏。模型请求与内部推理不会经此投影。审批事件由 Backend 生成。run.finished 的 data 为 status、text，前端据此渲染最终消息。SSE 最长约一分钟后重新连接，接收到终态会关闭。
+
+```text
+id: 7
+data: {"version":1,"run_id":"...","seq":7,"type":"tool.finished","data":{"call_id":"...","status":"ok","step":2}}
+```
+
+## Python 契约
+
+| 契约 | 字段或方法 |
+| --- | --- |
+| TaskIntent | task、config、可选 run_id |
+| CompactIntent | focus、config、可选 run_id |
+| QueryEngine | submit(session,intent)、compact(session,intent)、cancel(run_id) |
+| RunResult | run_id、status、stop_reason、steps、usage、log_path、final_text、error、export_path、context_report |
+| Message | role、content、tool_calls、tool_call_id、provider_state |
+| ToolCall | call_id、name、arguments_json |
+| ToolResult | call_id、status、content、error_code、truncated、duration_ms |
+| ModelProvider | capabilities(model)、异步 complete(request) |
+| ExecutionWorkspace | read、exists、write、files、command、export、close |
+| ApprovalHandler | 异步 approve(ApprovalRequest) → bool |
+
+RunConfig 默认模型 deepseek-flash，max_steps 为 80，模型超时 60 秒，工具超时 30 秒，最大输出 8192 tokens，可重试次数 2。Web 根据 claim 指定模型和上下文限制，其他字段使用默认值。CLI 可通过参数覆盖部分字段。
+
+CLI 命令由 [dispatcher.py](../../src/omniassistant/commands/dispatcher.py) 分发。当前注册项为 /new、/exit、/context、/status、/help、/resume、/config、/permissions，另有专用 /compact。未知命令报错。普通文本进入 TaskIntent，Web 文本不会经过此 Dispatcher。
+
+## Agent-env 契约
+
+Manager 处理 POST /v1/sandboxes、GET/DELETE /v1/sandboxes/{id} 和 POST /v1/sandboxes/{id}/route。创建使用 {"template":"linux"}，route 返回 base_url 和 Bearer token。文件 GET/PUT /files/{path} 与命令 POST /execs 发到该 base_url。
+
+命令输入 argv、cwd、timeout_seconds，输出执行 ID。GET /execs/{id}/events?after=0 返回 NDJSON，stdout/stderr 以 Base64 编码，帧 seq 必须连续，exit_code=0 可以省略。DELETE /execs/{id} 请求取消。远端有记录保留期，事件丢失视为未知结果。适配实现见 [agent_env.py](../../src/omniassistant/services/workspace/agent_env.py)。
+
+## 评测进程契约
+
+统一入口为 python -m evaluation.run swe-bench --output DIR。可选 --agent 指向外部可执行程序。Agent 在当前题目检出目录执行，从 stdin 读取 UTF-8 issue，通过编辑目录交付修改，评测器收集 Git diff。
+
+Agent 退出 0 时收集修改，退出 1 时该题记录 error.txt 并以空预测计分，其他非零状态中止批次。内置适配器允许步数耗尽时收集部分补丁，最终是否 resolved 由官方 harness 判定。
+
+实验保存 dataset.json、dataset.sha256、manifest.json、instances/<id>/model.patch、predictions.jsonl 和 summary.json。使用 --sample-ratio 时，比例、种子和入选 ID 写入 manifest，恢复运行复用同一集合。默认单题超时 1800 秒，--phase 支持 all、predict、grade，官方评分依赖锁定 swebench==4.1.0。
+
+源码入口见 [pipeline.py](../../evaluation/swe_bench/pipeline.py)和[内置适配器](../../evaluation/agents/omniassistant_agent.py)。

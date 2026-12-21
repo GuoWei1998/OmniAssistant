@@ -8,7 +8,7 @@
 
 除了"Agent 能不能完成任务"，项目同样关注执行过程的**可靠性、安全性、可恢复性与性能**。
 
-> **当前版本 v0.5** 已支持通过网页提交任务、审批工具和下载产物，CLI 支持本地与沙箱执行。了解现有模块和一次任务的数据流，见[当前架构](docs/architecture.md)。
+> **当前版本 v0.5** 已支持通过网页提交任务、审批工具和下载产物，CLI 支持本地与沙箱执行。了解现有模块和一次任务的数据流，见[当前架构](docs/design/overview.md)。
 
 ## 本地开发
 
@@ -297,20 +297,20 @@ V0.1 使用内存会话，用 JSONL 保存详细执行事件；后续按需引�
 - [x] 命令超时、取消和沙箱生命周期日志
 - [ ] 在已部署的 Docker / Kubernetes 实例上验证连接、执行和资源回收
 
-镜像、资源限制和网络策略由 Agent-env 部署配置决定。接入方式见 [V0.2 设计](docs/v0.2-design.md)，服务器部署验收见 [V0.2 验证指南](docs/v0.2-verification.md)。
+镜像、资源限制和网络策略由 Agent-env 部署配置决定。接入方式见 [沙箱接口](docs/design/contracts.md#agent-env-契约)，服务器部署验收见 [使用指南](docs/usage.md)。
 
 **建议周期：1–2 周**
 
 ### V0.3 — Coding Agent 评测
 
-使用 SWE-bench Full 全量 test split 验证仓库修复能力，逐题生成补丁并交给官方评分器。实现与验收方式见 [v0.3 评测设计](docs/v0.3-design.md)。
+使用 SWE-bench Full 全量 test split 验证仓库修复能力，逐题生成补丁并交给官方评分器。实现与验收方式见 [评测流程](docs/design/overview.md#三种入口的范围)。
 
 ### 后续方向（草案，待细化）
 
 | 阶段 | 方向 |
 |---|---|
 | V0.4 | Context 与 Memory：上下文压缩、会话持久化、Checkpoint 与任务恢复 |
-| V0.5 | [后端服务与 Web 工作台](docs/v0.5-design.md)。Spring Boot、异步 Worker、沙箱文件交付、审批、SSE、个人用量与管理工作台。[启动与测试](docs/usage.md#v05-web-工作台) |
+| V0.5 | [后端服务与 Web 工作台](docs/design/backend.md)。Spring Boot、异步 Worker、沙箱文件交付、审批、SSE、个人用量与管理工作台。[启动与测试](docs/usage.md#v05-web-工作台) |
 | V0.6 | Research Agent：Web Search / Fetch、文档解析、报告生成 |
 | V0.7+ | MCP / Skills、本地模型接入、Personal Assistant |
 

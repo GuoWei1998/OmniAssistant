@@ -124,7 +124,7 @@ bash examples/run_local.sh /tmp/demo-workspace
 bash examples/run_sandbox.sh /tmp/demo-workspace
 ```
 
-部署验收的完整流程见 [v0.2 验证指南](v0.2-verification.md)，沙箱接入设计见 [v0.2 设计](v0.2-design.md)。
+部署验收的完整流程见 [使用指南中的 Web 验收](#v05-web-工作台)，沙箱接入设计见 [沙箱契约](design/contracts.md#agent-env-契约)。
 
 ## 运行 v0.3 评测
 
@@ -152,7 +152,7 @@ evaluation/.venv/bin/python -m evaluation.run swe-bench --sample-ratio 0.01 --se
 
 新实验省略 `--seed` 会随机抽题；相同数据快照和种子可复现实验选题。样本 ID 保存在 `manifest.json`，同目录续跑或单独评分可省略抽样参数。抽样报告的解决率以实际抽中题数为分母。
 
-用 `--timeout` 指定单题推理秒数，`--retry-errors` 重试已记录的推理错误。`--namespace none` 使用本机构建的官方评分镜像。新模型、适配器或推理环境使用新的输出目录。内置适配器默认用 `python:3.12` 执行 Agent 的命令，可通过 `OMNI_EVAL_IMAGE` 指定其他推理镜像。对于自定义 Agent，`--agent` 接受可执行文件路径，协议见 [v0.3 设计](v0.3-design.md)。
+用 `--timeout` 指定单题推理秒数，`--retry-errors` 重试已记录的推理错误。`--namespace none` 使用本机构建的官方评分镜像。新模型、适配器或推理环境使用新的输出目录。内置适配器默认用 `python:3.12` 执行 Agent 的命令，可通过 `OMNI_EVAL_IMAGE` 指定其他推理镜像。对于自定义 Agent，`--agent` 接受可执行文件路径，协议见 [系统评测说明](design/overview.md#三种入口的范围)。
 
 完成后查看 `summary.json` 的 `resolved_rate`、`agent_errors` 和 `errors`，沿 `official_report` 查看官方逐题 ID 清单。存在推理或评分错误时全流程返回非零，并保留已生成的结果。
 
