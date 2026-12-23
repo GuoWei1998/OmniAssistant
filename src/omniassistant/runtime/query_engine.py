@@ -45,7 +45,7 @@ class QueryEngine:
         run_directory: Path | None = None,
         observer: Callable[[dict], None] | None = None,
         sink_factory: Callable[[Path], EventSink],
-        execution_factory: Callable[[Session, RunEvents], ExecutionWorkspace] | None = None,
+        execution_factory: Callable[[Session, RunEvents], ExecutionWorkspace],
     ):
         self.include_global_instructions = include_global_instructions
         self.run_directory = run_directory
@@ -140,8 +140,7 @@ class QueryEngine:
         try:
             sink = self.sink_factory(path)
             events = RunEvents(sink, session.session_id, run_id, self._observe)
-            if self.execution_factory is not None:
-                execution = self.execution_factory(session, events)
+            execution = self.execution_factory(session, events)
             events.emit(
                 "run.started",
                 {
@@ -149,11 +148,11 @@ class QueryEngine:
                     "workspace": str(session.workspace),
                     "user_id": session.user_id,
                     "config": asdict(config),
-                    "environment": execution.label if execution else "local",
+                    "environment": execution.label,
                 },
             )
             executor = ToolScheduler(ToolExecutor(self.registry, self.approval, events))
-            context = self.context(session, config, execution.label if execution else "local")
+            context = self.context(session, config, execution.label)
             tools = self.registry.schemas()
             journal = SessionWrite(store, session)
             history = journal.start(run_id, config.model, task if compact_focus is None else None)

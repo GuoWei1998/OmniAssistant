@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from uuid import uuid4
 
 from omniassistant import __version__
 from omniassistant.bootstrap import build_engine
@@ -15,51 +14,9 @@ from omniassistant.contracts.requests import TaskIntent
 from omniassistant.contracts.runs import RunConfig
 from omniassistant.infrastructure.trace.jsonl import JsonlEventSink
 from omniassistant.services.api.deepseek import DeepSeekProvider
+from omniassistant.services.workspace.evaluation import EvaluationWorkspace
 from omniassistant.sessions.transcript import Session
-from omniassistant.tools.base import ToolRegistry
-from omniassistant.tools.command import ExecuteCommand
-from omniassistant.tools.files import ReadFile, SearchCode, WriteFile
-
-
-class SandboxCommand(ExecuteCommand):
-    """Reuse the bounded subprocess collector; only the disposable checkout is mounted."""
-
-    async def execute(self, arguments, context):
-        name = f"omni-eval-{uuid4().hex}"
-        relative = arguments.get("cwd", ".")
-        image = os.environ.get("OMNI_EVAL_IMAGE", "python:3.12")
-        argv = [
-            "docker",
-            "run",
-            "--rm",
-            "--name",
-            name,
-            "--network",
-            "none",
-            "--user",
-            f"{os.getuid()}:{os.getgid()}",
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges",
-            "--pids-limit",
-            "256",
-            "--mount",
-            f"type=bind,src={context.workspace},dst=/workspace",
-            "--workdir",
-            str(Path("/workspace") / relative),
-            image,
-            *arguments["argv"],
-        ]
-        try:
-            return await super().execute({"argv": argv}, context)
-        finally:
-            subprocess.run(
-                ["docker", "rm", "-f", name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-            )
+from omniassistant.tools import coding_tools
 
 
 class BenchmarkApproval:
@@ -97,16 +54,16 @@ async def main():
         thinking=settings.thinking,
         context_window=settings.context_window,
     )
-    registry = ToolRegistry()
-    for tool in (ReadFile(), SearchCode(), WriteFile(), SandboxCommand()):
-        registry.register(tool)
     try:
         archive = Path(os.environ["OMNI_EVAL_LOG_DIR"])
         runtime = build_engine(
             provider,
-            registry,
+            coding_tools(),
             BenchmarkApproval(),
             include_global_instructions=False,
+            execution_factory=lambda session, events: EvaluationWorkspace(
+                session.workspace, os.environ.get("OMNI_EVAL_IMAGE", "python:3.12")
+            ),
             session_directory=archive / "sessions",
             sink_factory=lambda path: JsonlEventSink(archive / path.parent.name / path.name),
         )

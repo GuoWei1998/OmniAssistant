@@ -106,12 +106,32 @@ data: {"version":1,"run_id":"...","seq":7,"type":"tool.finished","data":{"call_i
 | ToolCall | call_id、name、arguments_json |
 | ToolResult | call_id、status、content、error_code、truncated、duration_ms |
 | ModelProvider | capabilities(model)、异步 complete(request) |
-| ExecutionWorkspace | read、exists、write、files、command、export、close |
+| ExecutionWorkspace | normalize_path、prepare_command、read、read_for_write、exists、write、files、command、export、close |
 | ApprovalHandler | 异步 approve(ApprovalRequest) → bool |
 
 RunConfig 默认模型 deepseek-flash，max_steps 为 80，模型超时 60 秒，工具超时 30 秒，最大输出 8192 tokens，可重试次数 2。Web 根据 claim 指定模型和上下文限制，其他字段使用默认值。CLI 可通过参数覆盖部分字段。
 
 CLI 命令由 [dispatcher.py](../../src/omniassistant/commands/dispatcher.py) 分发。当前注册项为 /new、/exit、/context、/status、/help、/resume、/config、/permissions，另有专用 /compact。未知命令报错。普通文本进入 TaskIntent，Web 文本不会经过此 Dispatcher。
+
+
+### ExecutionWorkspace
+
+每个 Run 注入一个执行环境对象，ToolContext.execution 为必填关键字参数。QueryEngine 只接收工厂；默认装配提供 LocalWorkspace，Web 使用 AgentEnvWorkspace，评测使用 EvaluationWorkspace。
+
+| 方法 | 输入与输出约定 |
+| --- | --- |
+| normalize_path(path, allow_root=False) | 同步校验并返回工作区相对路径；各适配器保留自身路径限制 |
+| prepare_command(cwd) | 异步返回规范化工作目录；本地检查目录存在，沙箱只做路径检查，避免未审批就创建环境 |
+| read(path, limit) | 返回 bytes，超过文件字节上限时报错，缺失文件返回 file_unavailable 错误 |
+| read_for_write(path, limit) | 返回旧文件 bytes；确认可新建时返回 None；不可访问不能等同于不存在 |
+| exists(path) | 返回 bool，只有确认缺失才为 false；不能确认时抛出错误 |
+| write(path, content, expected_hash=..., limit=...) | expected_hash 和 limit 为必填关键字参数，写入前再次核对旧内容；None 指纹仅用于新文件 |
+| files(path) | 返回文件相对路径列表及截断标记；本地最多 4096 项，Agent env 最多 256 项，搜索结果继承截断状态 |
+| command(argv, cwd, timeout_s, output_limit) | 返回 CommandOutput：退出码、stdout/stderr bytes 和截断标记；output_limit 为每个输出流的保留上限 |
+| export(destination) | 返回导出目录或 None；本地及评测不复制额外产物，Agent env 按上传和导出策略交付 |
+| close() | 回收该对象持有的资源，允许重复调用，不删除调用方的代码目录 |
+
+普通工具失败沿用 ToolError，超时使用 TimeoutError；无法安全继续或确认清理时使用 ExecutionError，由 Runtime 停止任务。Agent env 仍通过单独 HTTP 协议调用，Python 接口统一不改变其服务端协议。原子替换与远程 HTTP 写入具有不同能力，不承诺跨环境原子条件写入。
 
 ## Agent-env 契约
 

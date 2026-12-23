@@ -16,15 +16,17 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from omniassistant.adapters.agent_env import AgentEnvWorkspace
+from omniassistant.contracts.workspace import ExecutionWorkspace
 from omniassistant.errors import ToolError
-from omniassistant.events import JsonlEventSink, RunEvents
-from omniassistant.execution import ExecutionWorkspace
-from omniassistant.models import ToolContext
+from omniassistant.events import RunEvents
+from omniassistant.infrastructure.trace.jsonl import JsonlEventSink
+from omniassistant.services.workspace.agent_env import AgentEnvWorkspace
+from omniassistant.services.workspace.local import LocalWorkspace
 from omniassistant.tools import coding_tools
+from omniassistant.tools.protocol import ToolContext
 
 
-async def demo(workspace: Path, execution: ExecutionWorkspace | None) -> None:
+async def demo(workspace: Path, execution: ExecutionWorkspace) -> None:
     registry = coding_tools()
     registry.freeze()
     context = ToolContext(
@@ -55,17 +57,15 @@ async def demo(workspace: Path, execution: ExecutionWorkspace | None) -> None:
 
         # 4. In sandbox mode, export the modified file back to a local copy.
         #    export() receives the destination directory, like the runtime does.
-        if execution is not None:
-            destination = Path(tempfile.mkdtemp(prefix="workspace-demo-export-")) / "exports"
-            if await execution.export(destination):
-                exported = (destination / "message.txt").read_text().strip()
-                print(f"[{environment}] exported: {exported!r}")
+        destination = Path(tempfile.mkdtemp(prefix="workspace-demo-export-")) / "exports"
+        if await execution.export(destination):
+            exported = (destination / "message.txt").read_text().strip()
+            print(f"[{environment}] exported: {exported!r}")
     except ToolError as error:
         print(f"[{environment}] tool error: {error}")
         raise SystemExit(1) from None
     finally:
-        if execution is not None:
-            await execution.close()
+        await execution.close()
 
 
 def main() -> None:
@@ -83,7 +83,7 @@ def main() -> None:
     seed = workspace / "message.txt"
     seed.write_text("before\n")
 
-    execution: ExecutionWorkspace | None = None
+    execution: ExecutionWorkspace = LocalWorkspace(workspace)
     if arguments.mode == "sandbox":
         execution = AgentEnvWorkspace(
             arguments.manager,

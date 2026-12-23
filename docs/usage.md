@@ -31,10 +31,10 @@ docker compose --env-file .env -f deploy/docker-compose.yml up -d --build --no-d
 
 ## 2. 调度机制
 
-CLI 在启动时组装 `execution_factory`（`src/omniassistant/entrypoints/cli.py`），Runtime 只接收工作区工厂：
+CLI 在启动时选择执行环境工厂，QueryEngine 为每个 Run 创建一个 Workspace 对象，再通过 ToolContext.execution 交给工具：
 
 ```python
-# cli.py 中的分派逻辑（简化）
+# cli.py 中的装配逻辑（简化）
 mode = arguments.execution or ("sandbox" if manager_url else "local")
 if mode == "sandbox":
 
@@ -43,20 +43,26 @@ if mode == "sandbox":
             manager_url, session.workspace, events, uploads, exports, manager_token=token
         )
 else:
-    execution_factory = None
+
+    def execution_factory(session, events):
+        return LocalWorkspace(session.workspace)
 ```
 
-工厂产出的 `ExecutionWorkspace` 注入 `ToolContext.execution`。每个工具在 `execute` 里按这个字段分支：
+所有工具使用同一接口，不再按 execution 是否存在分支。例如，命令工具调用：
 
 ```python
-# 例如 execute_command：
-if context.execution:                     # sandbox：远程执行
-    output = await context.execution.command(argv, cwd, timeout_s, limit)
-else:                                     # local：本机子进程
-    process = await asyncio.create_subprocess_exec(*argv, cwd=cwd, ...)
+output = await context.execution.command(argv, cwd, timeout_s, limit)
 ```
 
-因此**切换执行方式不改工具、不改模型提示、不改 Runtime**，只有 CLI 参数不同。Runtime 以 Run 为粒度管理沙箱生命周期：首次文件操作或获批命令时惰性创建，退出路径上始终尝试释放。
+LocalWorkspace 负责本地文件和进程，AgentEnvWorkspace 负责远程沙箱。评测入口注入 EvaluationWorkspace，文件保留在临时检出目录，命令进入挂载该目录的受限 Docker；不需要替换命令工具。
+
+切换环境由入口配置决定，Prompt 根据环境标签补充对应说明。QueryEngine 在普通任务成功后调用导出，在所有结束路径等待关闭；本地不额外导出，沙箱首次使用时惰性创建，远程故障不会自动回落本地。
+
+Workspace 接口与架构见[执行环境设计](design/agent-runtime.md#842-执行环境workspace-协议)。离线回归执行 `uv run pytest -q`。Docker 引擎启动后，可单独验证评测工作区：
+
+```sh
+OMNI_WORKSPACE_DOCKER_TEST=1 uv run pytest -q tests/test_workspaces.py -k real_docker
+```
 
 ## 3. 本地执行
 
@@ -152,7 +158,7 @@ evaluation/.venv/bin/python -m evaluation.run swe-bench --sample-ratio 0.01 --se
 
 新实验省略 `--seed` 会随机抽题；相同数据快照和种子可复现实验选题。样本 ID 保存在 `manifest.json`，同目录续跑或单独评分可省略抽样参数。抽样报告的解决率以实际抽中题数为分母。
 
-用 `--timeout` 指定单题推理秒数，`--retry-errors` 重试已记录的推理错误。`--namespace none` 使用本机构建的官方评分镜像。新模型、适配器或推理环境使用新的输出目录。内置适配器默认用 `python:3.12` 执行 Agent 的命令，可通过 `OMNI_EVAL_IMAGE` 指定其他推理镜像。对于自定义 Agent，`--agent` 接受可执行文件路径，协议见 [系统评测说明](design/overview.md#三种入口的范围)。
+用 `--timeout` 指定单题推理秒数，`--retry-errors` 重试已记录的推理错误。`--namespace none` 使用本机构建的官方评分镜像。新模型、适配器或推理环境使用新的输出目录。内置适配器默认用 `python:3.12` 执行 Agent 的命令，可通过 `OMNI_EVAL_IMAGE` 指定其他推理镜像。对于自定义 Agent，`--agent` 接受可执行文件路径，协议见 [系统评测说明](design/overview.md#三种使用入口)。
 
 完成后查看 `summary.json` 的 `resolved_rate`、`agent_errors` 和 `errors`，沿 `official_report` 查看官方逐题 ID 清单。存在推理或评分错误时全流程返回非零，并保留已生成的结果。
 

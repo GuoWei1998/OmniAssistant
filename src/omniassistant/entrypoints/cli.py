@@ -17,6 +17,7 @@ from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.permissions.protocol import ApprovalRequest
 from omniassistant.services.api.deepseek import DeepSeekProvider
 from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, http_base, transfer_paths
+from omniassistant.services.workspace.local import LocalWorkspace
 from omniassistant.sessions.service import INTERRUPTED
 from omniassistant.sessions.transcript import Session
 from omniassistant.tools import coding_tools
@@ -118,7 +119,10 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         raise ValueError("Pass a task argument when stdin is not interactive.")
     manager_url = arguments.agent_env_url or settings.agent_env_url
     mode = arguments.execution or ("sandbox" if manager_url else "local")
-    execution_factory = None
+
+    def execution_factory(session, events):
+        return LocalWorkspace(session.workspace)
+
     if mode == "sandbox":
         if not manager_url:
             raise ValueError(

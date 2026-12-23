@@ -6,6 +6,7 @@ import pytest
 from helpers import Approval, MemorySink, call
 
 from omniassistant.events import RunEvents
+from omniassistant.services.workspace.local import LocalWorkspace
 from omniassistant.tools import coding_tools
 from omniassistant.tools.executor import ToolExecutor
 from omniassistant.tools.protocol import ToolContext
@@ -18,7 +19,15 @@ def execute(tmp_path, *calls, approval=None, timeout=2, max_result_bytes=20480):
     executor = ToolScheduler(
         ToolExecutor(coding_tools(), approval or Approval(), RunEvents(sink, "s", "r"))
     )
-    context = ToolContext(tmp_path, "s", "r", 1, timeout, max_result_bytes=max_result_bytes)
+    context = ToolContext(
+        tmp_path,
+        "s",
+        "r",
+        1,
+        timeout,
+        max_result_bytes=max_result_bytes,
+        execution=LocalWorkspace(tmp_path),
+    )
     return asyncio.run(executor.execute_batch(calls, context)), sink.events
 
 
@@ -211,7 +220,7 @@ def test_command_cancel_stops_current_and_remaining_calls(tmp_path):
         executor = ToolScheduler(
             ToolExecutor(coding_tools(), Approval(), RunEvents(sink, "s", "r"))
         )
-        context = ToolContext(tmp_path, "s", "r", 1, 30)
+        context = ToolContext(tmp_path, "s", "r", 1, 30, execution=LocalWorkspace(tmp_path))
         calls = (
             call(
                 "execute_command",

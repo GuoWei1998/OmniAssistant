@@ -84,7 +84,7 @@ class ToolExecutor:
                     call.call_id,
                     call.name,
                     arguments,
-                    context.environment if context.execution else str(context.workspace),
+                    context.environment,
                     prepared.preview,
                     context.step_id,
                 )

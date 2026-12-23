@@ -1,5 +1,5 @@
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -39,8 +39,8 @@ class ToolContext:
     timeout_s: float
     max_file_bytes: int = 1024 * 1024
     max_result_bytes: int = 20 * 1024
-    execution: ExecutionWorkspace | None = None
+    execution: ExecutionWorkspace = field(kw_only=True)
 
     @property
     def environment(self) -> str:
-        return self.execution.label if self.execution else "local"
+        return self.execution.label

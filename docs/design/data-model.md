@@ -9,7 +9,8 @@
 | Run 当前步数和累计模型用量 | QueryEngine / QueryLoop | RunContext，结束时形成 RunResult |
 | RunView | StateStore reducer | 可重建的进程内状态 |
 | 重复投递回执 | Python Worker | 私有卷 Receipt |
-| 不可变输入和成功结果文件 | Backend / Worker | snapshots 和 artifacts 卷 |
+| 输入及成功结算后的文件快照 | Backend 写入，Worker 读取 | snapshots 文件存储卷 |
+| 每次任务导出的可下载文件 | Worker 写入，Backend 读取并提供下载 | artifacts 文件存储卷 |
 | 刷新令牌、事件缓存和控制通知 | Auth / Realtime / Worker | Redis |
 
 Web 数据库 Session 与 Python Session 通过会话 ID 对应。Web 使用 UUID 字符串，Worker 归一化后保存日志。CLI 使用本地生成的会话 ID。Python Session.user_id 默认为 local，真实 Web 用户归属由 Backend 验证。
@@ -212,6 +213,29 @@ sessions.model_id 有外键。runs.model_id 保存字符串及配置快照，SQL
 
 成功导出后，Worker 将文件放到 artifacts/<run_id>/sample.txt。Backend 生成新的 workspace_snapshots，将 runs.result_snapshot_id 和 sessions.current_snapshot_id 指向该版本，并记录终态和上下文报告。下一轮从这个快照读文件，旧 Run 的下载内容仍独立保存。
 
+### 文件卷是什么
+
+Docker 卷是容器使用的持久存储空间。`snapshots` 和 `artifacts` 是部署中定义的两个卷名，在 Backend 和 Worker 容器内分别挂载为 `/data/snapshots` 与 `/data/artifacts`。同名卷让两个容器访问同一批文件，普通容器重建后文件仍保留；显式删除卷则会删除其中数据。卷并不是用户电脑上的原始文件夹。
+
+数据库保存文件的归属、清单、指纹和版本引用，卷保存实际文件内容。快照用于固定任务输入和成功后的版本；产物用于按任务下载。它们与沙箱中的临时工作副本分别保存。
+
+### 示例：把 sample.txt 从 original 改为 verified
+
+以下 A、B 和 R1 是便于阅读的示例 ID，实际使用生成的 ID。假设用户批准修改，任务完成且通过后端核验。
+
+| 阶段 | 文件在哪里、内容是什么 | 数据库记录 |
+| --- | --- | --- |
+| 上传 | Backend 将 `original` 保存到 `/data/snapshots/A/sample.txt` | workspace_snapshots 新增快照 A，清单记录路径、大小和指纹 |
+| 提交 R1 | 固定快照 A 作为本轮输入 | runs.snapshot_id 指向 A |
+| 沙箱执行 | Worker 读取 A 并上传到沙箱，Agent 将沙箱副本改为 `verified`；A 保持 `original` | runs.sandbox_id 记录执行沙箱 |
+| 导出 | Worker 将 `verified` 保存到 `/data/artifacts/R1/sample.txt` | 结果结算时 runs.artifact_manifest 保存产物信息，供下载接口定位 |
+| 成功结算 | Backend 根据核验后的输入和产物生成 `/data/snapshots/B/sample.txt`，内容为 `verified` | runs.result_snapshot_id 与 sessions.current_snapshot_id 指向 B |
+| 下一轮提问 | 默认以 B 为输入；没有新附件覆盖时，Agent 读到 `verified` | 新 Run 的输入快照指向 B |
+
+“不可变”表示创建快照 B，而不是把快照 A 中的 `original` 改掉。历史任务仍能定位自己的输入和下载产物。快照中未变化的文件可通过硬链接复用，不一定再复制一份物理内容。
+
+用户电脑上的原文件仍是 `original`，需要下载产物后自行保存或替换。任务失败、取消或结果未通过核验时，不按上述成功路径推进会话文件版本。
+
 ## 文件记录
 
 | 路径 | 内容与生命周期 |
@@ -249,3 +273,148 @@ Flyway 启动时按 V1–V6 顺序升级数据库。V2 加项目归档，V3 加 
 目标目录必须全新且在源目录外。确认备份、权限、挂载路径和升级结果后，再启动匹配版本。回退需同时恢复代码、数据库及文件卷对应快照，并核对切换后实际发生的副作用。
 
 当前没有自动数据库降级脚本或全局文件回收策略。新数据迁移方案必须另行评审，不能只回退代码。
+
+## 端到端示例：从网页提交到文件修改完成
+
+假设用户已登录，在新对话上传内容为 `original` 的 `sample.txt`，然后输入：
+
+> 把 sample.txt 改成 verified，再读取确认。
+
+以下用 S1 表示会话、R1 表示本次任务、A 和 B 表示修改前后的快照，均为示例 ID。假设用户批准修改，执行及后端核验都成功。模型具体调用次数可能不同，下面按阶段说明数据读写。
+
+| 存储位置 | 保存内容 |
+| --- | --- |
+| PostgreSQL 数据库 | 用户归属、会话、任务状态、审批、公开事件和文件版本引用 |
+| 文件存储卷 | 上传快照及下载产物的实际文件内容 |
+| Worker 私有日志 | 模型会话历史、执行过程、沙箱标识及完成回执 |
+
+这里的“本地日志”是服务器上 Worker 的私有文件，不是用户浏览器所在电脑的日志。
+
+### 1. 上传文件：保存原始版本
+
+后端读取项目归属，确认用户有权上传，然后：
+
+- 写文件：`/data/snapshots/A/sample.txt`，内容为 `original`。
+- 写数据库：workspace_snapshots 新增快照 A，保存项目、文件路径、大小和指纹。
+
+此时文件已上传，Agent 尚未执行任务。
+
+### 2. 发送问题：创建会话与任务
+
+后端读取 users、workspaces、model_configs，检查身份、项目、模型与额度；读取 runs 检查请求是否重复以及会话是否已有活动任务。普通对话使用个人默认项目，没有时先创建。
+
+首次发送在同一事务中完成以下写入。
+
+| 写入的表 | 内容 |
+| --- | --- |
+| sessions | 新建 S1，记录用户、项目、模型和标题 |
+| runs | 新建 R1，保存问题、请求键、配置和输入快照 A，状态为 queued |
+| outbox | 保存需要派发 R1 的记录 |
+| run_events | 保存 user.message，即用户提问事件 |
+
+S1 是持续对话，R1 是本次问题的执行。已有会话继续提问时，读取并锁定原 sessions 记录，不再创建会话。
+
+### 3. 派发任务：交给 Worker
+
+后端读取 outbox，把 R1 发到 RabbitMQ，确认发送后更新 outbox.sent_at。
+
+Worker 收到任务后：
+
+- 检查私有目录中的 receipt.json；如果已完成，就读取回执并重发原结果，不重复执行。
+- 通过后端认领任务。后端读取并锁定 runs，写入执行身份、Worker、租约和开始时间，状态变为 running。
+- 取得后端返回的任务、配置和文件清单，读取快照 A 的文件，核对大小及指纹。
+
+执行期间 Worker 定期查询控制接口，后端读取取消状态并更新 runs.lease_until，保持执行权有效。
+
+### 4. 准备会话：恢复历史并记录开始
+
+Worker 查找 `/data/private/sessions/S1.jsonl`。新会话没有旧日志；已有会话则读取并重放，恢复有效模型历史。
+
+本次开始时：
+
+- 追加会话日志：保存任务开始及用户问题。
+- 写执行日志：`/data/private/runs/R1/events.jsonl`，记录模型请求、响应、步骤和工具过程。
+
+会话日志用于后续继续对话，执行日志用于追查本次任务如何执行，两者分别保存。
+
+### 5. 读取文件：在沙箱中执行
+
+模型要求读取 sample.txt，Runtime 创建沙箱，把快照 A 的文件上传进去。
+
+- 写私有文件 sandbox.json：保存沙箱 ID，便于失联后清理。
+- 通过后端更新 runs.sandbox_id。
+- 读取沙箱中的 sample.txt，得到 `original`。
+- 追加会话日志：保存模型的工具调用及对应读取结果。
+- 追加执行日志：记录工具调用、结果等过程信息。
+
+Worker 将允许公开的执行事件发送给后端，后端写入 run_events。网页通过事件连接看到执行进度。事件在事务提交后还会写入 Redis 缓存，缓存缺失时可以回读数据库。
+
+### 6. 请求写入：保存审批
+
+模型提出写入 `verified`，Runtime 先读取文件、生成修改预览及指纹，再请求审批。
+
+| 数据库操作 | 内容 |
+| --- | --- |
+| 写 tool_approvals | 新增待审批记录，保存工具、预览和期限 |
+| 更新 runs | 状态变为 waiting_approval |
+| 写 run_events | 保存审批请求，供网页展示 |
+
+用户点击批准后，后端读取任务归属和审批状态，更新 tool_approvals 的决定、决定人和时间，将任务恢复为 running，并保存审批决定事件。Worker 查询到批准后继续，Runtime 同时将审批过程写入执行日志。
+
+开启自动审批时，后端读取账号设置并自动作出决定，审批与审计记录仍会保存。
+
+### 7. 写入并再次读取：保存工具结果
+
+Runtime 重新读取文件并检查指纹，确认审批期间未发生变化，然后：
+
+- 写沙箱文件：将 sample.txt 改为 `verified`。
+- 再次读取沙箱文件：确认修改结果。
+- 追加会话日志：按工具批次保存模型调用及对应结果。
+- 追加执行日志：保存执行过程。
+- 经 Worker 向后端发布公开事件，写入 run_events。
+
+此时快照 A 仍为 `original`，用户电脑上的原文件也没有变化。
+
+### 8. 模型回复：保存历史并导出文件
+
+模型返回“已修改并确认”。Runtime 将最终回复追加到会话日志，导出文件并等待沙箱清理，记录执行结果及会话结束事实。
+
+随后 Worker：
+
+| 文件操作 | 内容 |
+| --- | --- |
+| 读取导出文件，写产物卷 | 将 `verified` 保存到 `/data/artifacts/R1/sample.txt` |
+| 写 receipt.json | 保存本次执行身份与完成结果，供重复投递时读取重发 |
+| 读取 events.jsonl | 将尚未发布的公开事件投影发送给后端 |
+
+Worker 最后发送任务结果及公开事件的最后编号。这里的执行完成，还需要经过后端核验才能成为最终业务状态。
+
+### 9. 后端结算：保存成功版本
+
+后端读取 runs、run_events 和 tool_approvals，核对执行身份、事件完整性和审批。结果先到时，暂存到 runs.pending_result，等待事件补齐。
+
+满足条件后读取输入快照和产物，核验文件，执行以下操作。
+
+| 写入位置 | 内容 |
+| --- | --- |
+| snapshots 文件卷 | 新建快照 B，sample.txt 内容为 `verified`，A 保持不变 |
+| workspace_snapshots | 新增 B 的归属和文件清单 |
+| runs | 保存 completed、停止原因、最终回复、用量、产物清单、结果快照 B 和结束时间，清除暂存结果 |
+| sessions | current_snapshot_id 指向 B，更新上下文用量报告和会话更新时间 |
+| tool_approvals | 关闭仍未结算的审批项 |
+| run_events | 保存 run.finished，供网页显示最终回复与状态 |
+
+文件核验失败时不会按成功路径推进会话文件版本，Runtime 报告的完成也可能被后端改为失败。
+
+### 10. 网页展示、下载与下一轮提问
+
+网页通过后端读取任务和事件，不直接读取 Worker 私有日志。
+
+| 用户操作 | 实际读取的数据 |
+| --- | --- |
+| 刷新网页 | 后端读取 sessions、runs、run_events 和审批记录，恢复消息与任务状态 |
+| 查看实时进度 | 后端按事件游标读取 Redis 缓存，必要时从 run_events 补读 |
+| 下载文件 | 后端校验用户归属及产物清单，读取 `/data/artifacts/R1/sample.txt` |
+| 再次提问 | 后端读取 sessions.current_snapshot_id，以 B 为默认输入；Worker 读取 B，并重放 S1 会话日志 |
+
+下一轮的文件来自快照 B，模型对话来自 S1 的会话日志。下载只把文件交给用户，不会自动覆盖用户电脑上的原文件。

@@ -10,7 +10,7 @@ from uuid import UUID
 
 from omniassistant.errors import ExecutionError
 from omniassistant.services.workspace.agent_env import TRANSFER_LIMIT, transfer_paths
-from omniassistant.tools.workspace import read_bytes
+from omniassistant.services.workspace.paths import read_bytes
 
 SAFE_FIELDS = {
     "step.started": (),

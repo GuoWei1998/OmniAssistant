@@ -17,7 +17,12 @@ import httpx
 from omniassistant.contracts.workspace import CommandOutput
 from omniassistant.errors import ExecutionError, ToolError
 from omniassistant.events import RunEvents
-from omniassistant.tools.workspace import SKIP_DIRECTORIES, read_bytes, remote_path, resolve_path
+from omniassistant.services.workspace.paths import (
+    SKIP_DIRECTORIES,
+    read_bytes,
+    remote_path,
+    resolve_path,
+)
 
 FILE_LIMIT = 16 << 20
 TRANSFER_LIMIT = 64 << 20
@@ -245,8 +250,35 @@ class AgentEnvWorkspace:
             self.broken = True
             raise
 
-    async def write(self, path: str, content: bytes) -> None:
-        await self._ensure_ready()
+    def normalize_path(self, path: str, *, allow_root: bool = False) -> str:
+        return remote_path(path, allow_root=allow_root)
+
+    async def prepare_command(self, cwd: str) -> str:
+        # Lexical validation only: rejected commands must not create a sandbox.
+        return remote_path(cwd, allow_root=True)
+
+    async def read_for_write(self, path: str, limit: int) -> bytes | None:
+        try:
+            return await self.read(path, limit)
+        except ToolError as error:
+            if error.code != "file_unavailable":
+                raise
+            # A 404 can mean unavailable rather than absent; confirm before creating.
+            if await self.exists(path):
+                raise ToolError(
+                    "file_conflict", "Cannot confirm the current file contents."
+                ) from error
+            return None
+
+    async def write(
+        self, path: str, content: bytes, *, expected_hash: str | None, limit: int
+    ) -> None:
+        if len(content) > limit:
+            raise ToolError("file_too_large", "New content exceeds the file size limit.")
+        previous = await self.read_for_write(path, limit)
+        actual = hashlib.sha256(previous).hexdigest() if previous is not None else None
+        if actual != expected_hash:
+            raise ToolError("file_conflict", "Read the current file and use its sha256.")
         await self._upload(path, content)
 
     async def _cancel(self, job: str) -> None:

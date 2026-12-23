@@ -141,9 +141,10 @@ class Job:
                 await job.check()
                 return record
 
-            async def write(self, path, content):
+            async def _upload(self, path, content):
+                # Check immediately before upload, including write-time revalidation.
                 await job.check()
-                return await super().write(path, content)
+                return await super()._upload(path, content)
 
             async def command(self, *args, **kwargs):
                 await job.check()

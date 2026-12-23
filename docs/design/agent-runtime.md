@@ -26,7 +26,7 @@ Agent Runtime 接收一次任务，在会话中组织模型输入、调用模型
 | 每个运行时实例最多一个活动任务 | 并发任务由调用方安排多个实例；同一会话另有文件写锁保护 |
 | 工具批次串行执行 | 同一响应中的工具按顺序完成，不并行修改文件 |
 | 会话以追加日志持久化 | 先保存历史转换，再改变内存视图；压缩不覆盖旧记录 |
-| 本地和沙箱两种环境 | 执行循环复用，具体工具仍存在环境分支，尚未完全统一 |
+| 本地、沙箱和评测环境 | 经 ExecutionWorkspace 统一接入，具体隔离与文件交付语义由适配器负责 |
 
 模型协议、执行结果及工作区接口见[接口契约](contracts.md)。当前不包含多 Agent、插件等扩展。
 
@@ -300,7 +300,7 @@ Agent env 在首次需要文件或已批准命令时创建沙箱，同一任务�
 | 风险或缺口 | 当前边界及后续方向 |
 | --- | --- |
 | 工具副作用与日志存在故障窗口 | 对结果不明情况停止继续；不能承诺完全可复现或恰好执行一次 |
-| 本地及评测环境未完全统一为执行工作区 | 具体工具仍有环境分支，后续抽象需保持权限和结果语义 |
+| 执行环境的底层能力不同 | 接口统一不等于隔离、路径策略和原子写入能力完全一致；真实环境仍需验收 |
 | Python 会话默认用户为 local | Web 执行进程未注入真实用户 ID，真实归属以后端为准；不可用私有日志默认用户字段做 Web 授权 |
 | 上下文 token 为估算，摘要可能丢失细节 | 保留原始日志并用真实用量校准，硬限仍可能触发 |
 | 进度存储只含少量内存状态 | 未投影配置、权限或审批，不应当作完整任务服务 |
@@ -313,6 +313,8 @@ Agent env 在首次需要文件或已批准命令时创建沙箱，同一任务�
 本章按第 2.1 节的四层架构展开。模块名称用于说明职责；实现可以由多个文件共同承担，也可以尚未拆成独立类。“已实现”指具备本文所述功能；“部分实现”会列明已有能力与缺口；“待实现”仅保留职责占位，不代表已经提供可调用接口。
 
 ### 8.1 入口与装配层
+
+本层核心功能：入口预热 -> 配置与环境解析 -> 能力装配 -> 进入交互或执行模式
 
 #### 8.1.1 宿主入口：CLI / REPL、Web Worker、Headless / Evaluation
 
@@ -487,13 +489,110 @@ ProviderRouter 与 stream 协议待实现。原方案要求流式片段只用于
 
 #### 8.4.2 执行环境：Workspace 协议
 
-功能：封装文件、命令、导出和关闭操作，让主干不依赖具体沙箱协议。
+功能：统一文件、命令、导出和关闭操作，让工具通过同一接口使用本地、Agent env 或评测环境。
 
-当前为部分实现。ExecutionWorkspace 已定义读写、存在性、文件枚举、命令、导出与关闭接口，Agent env 适配器负责创建、路由、调用与清理。成功普通任务导出，压缩不为导出创建沙箱；取消和异常等待清理，未知结果不回落本地执行。
+##### 当前实现
 
-本地文件与命令仍由具体工具直接处理，评测的 Docker 命令也有专用适配，尚未全部变成统一 Workspace 实现。外围文件指纹、路径约束与远程结果校验继续由各实现承担。
+LocalWorkspace、AgentEnvWorkspace 和 EvaluationWorkspace 已统一接入 ExecutionWorkspace。入口选择工厂，QueryEngine 为每个任务创建对象，所有文件与命令工具经该对象执行；工具不再判断 execution 是否存在，评测不再替换命令工具。
 
-代码入口：[工作区契约](../../src/omniassistant/contracts/workspace.py)、[Agent env 适配器](../../src/omniassistant/services/workspace/agent_env.py)、[评测适配器](../../evaluation/agents/omniassistant_agent.py)。
+LocalWorkspace 管理本地文件与进程；EvaluationWorkspace 组合本地文件访问和受限 Docker 命令；二者复用 ProcessRunner 收集输出、限制执行时间及清理进程组。Agent env 保留 HTTP 适配、惰性创建与远程结果校验。
+
+本地直接修改文件、沙箱导出产物、评测收集 Git diff 的交付差异仍保留。当前完成离线回归及 HTTP／Docker 调用桩验证，真实 Docker、Agent env 和 Web 服务栈需在可用环境继续验收。
+
+##### 统一后的调用架构
+
+```mermaid
+flowchart TD
+    CLI[CLI 入口] --> Assembly[装配：选择执行环境]
+    Web[Web Worker] --> Assembly
+    Eval[评测入口] --> Assembly
+
+    Assembly --> Local[LocalWorkspace]
+    Assembly --> Remote[AgentEnvWorkspace]
+    Assembly --> Evaluation[EvaluationWorkspace]
+
+    Assembly -->|注入选定的 Workspace 工厂| Engine[QueryEngine]
+    Engine --> Loop[QueryLoop]
+    Loop --> Scheduler[ToolScheduler]
+    Scheduler --> Executor[ToolExecutor：校验、审批、复检]
+
+    Executor --> Read[ReadFile]
+    Executor --> Write[WriteFile]
+    Executor --> Search[SearchCode]
+    Executor --> Command[ExecuteCommand]
+
+    Read --> Port[ExecutionWorkspace 统一接口]
+    Write --> Port
+    Search --> Port
+    Command --> Port
+
+    Port -.本次选定的实现.-> Local
+    Port -.本次选定的实现.-> Remote
+    Port -.本次选定的实现.-> Evaluation
+
+    Local --> LocalFS[本地文件系统]
+    Local --> LocalProc[本地进程]
+
+    Remote --> API[Agent env HTTP 接口]
+    API --> Sandbox[远程沙箱]
+
+    Evaluation --> Checkout[本地临时检出目录：文件操作]
+    Evaluation --> Docker[受限 Docker：命令执行]
+
+    Engine -->|成功时导出，结束时关闭| Port
+```
+
+装配根根据入口配置选择工厂，QueryEngine 在本次任务中创建并持有一个实现对象，再通过 ToolContext 传给工具。图中三种实现表示可选项，不是依次尝试的执行路径；远程失败不能自动回落到本地执行。
+
+##### 职责划分
+
+| 模块 | 负责 | 边界 |
+| --- | --- | --- |
+| 入口与装配 | 选择环境，提供根目录、上传及导出要求、连接配置和执行控制 | 具体适配器由外围装配，不让 QueryLoop 按环境分支 |
+| QueryEngine | 创建本次 Workspace，成功普通任务调用导出，所有结束路径等待关闭 | 不实现本地进程管理、Docker 参数或 Agent env HTTP 请求 |
+| ToolExecutor | 参数 schema、权限、审批前预检和批准后复检、工具结果结算 | 环境切换不改变授权规则 |
+| 文件与命令工具 | 文本解码、行号、搜索匹配、指纹比对、diff 和模型可读结果 | 文件访问与进程执行交给 Workspace，不直接操作底层环境 |
+| Workspace 实现 | 路径与文件访问、底层写入、命令执行、输出收集及资源清理 | 不决定模型下一步、不裁决用户审批、不直接改会话历史 |
+
+ToolContext 中用于工具执行的 Workspace 对象始终存在，本地模式也显式注入 LocalWorkspace。Session 中的本地路径仍可用于指令、日志或上传源文件，不能把它等同于沙箱中的执行目录。
+
+##### 三种实现与接口语义
+
+| 实现 | 文件操作 | 命令执行 | 文件交付与资源 |
+| --- | --- | --- | --- |
+| LocalWorkspace | 在指定本地根目录内读写、枚举，保留路径检查和临时文件替换逻辑 | 本地子进程，保留环境变量筛选、输出上限和进程组清理 | 修改直接生效，本轮不额外复制导出；关闭只回收所持资源，不删除用户目录 |
+| AgentEnvWorkspace | 通过 Worker 文件接口操作沙箱副本 | 提交远程命令并校验执行事件 | 保留惰性创建、输入上传、显式导出及 Web 变更输入文件导出；结束时删除沙箱 |
+| EvaluationWorkspace | 读写本地临时检出目录 | 将同一目录挂载到受限 Docker，保留现有禁网及容器限制 | 保留文件修改供评测器收集 Git diff；回收命令容器，检出目录由评测器管理 |
+
+协议包含路径归一化、命令目录预检、读取、写前读取、存在性、写入、枚举、命令、导出和关闭，具体签名见[接口契约](contracts.md#executionworkspace)。共同规则如下。
+
+- 文件路径和命令工作目录使用相对路径。各实现负责根目录边界、符号链接、文件类型和大小检查；本地根目录路径不作为远程文件地址传递。既有禁止访问和传输的路径规则需要保留并逐项核对，不能在迁移时意外放宽。
+- read 返回受限字节内容，tools 负责文本解释；files 明确列表是否截断，搜索工具不能把部分枚举报告为完整结果。
+- exists 只有确认不存在时才返回 false。权限不足、远程不可访问或列表不完整必须报错，不能据此允许新建文件。read_for_write 返回旧文件字节，确认目标可新建时返回 None；write 接收 expected_hash 和文件大小限制，并在底层写入前再次核验。
+- 写入继续保留旧内容指纹、审批后复检和写入前检查。底层写入方式由适配器负责，不能因接口统一而丢失本地原有的临时文件写入与替换逻辑，也不宣称所有环境都支持原子条件写入。
+- command 接受 argv、相对 cwd、超时和输出上限，返回统一的退出码、stdout、stderr 和截断标记。默认不启用 shell，保留现有工具权限与审批流程。
+- 环境标签继续区分本地与隔离执行，供 Prompt、审批预览和日志使用。统一接口不意味着本地命令获得沙箱隔离。
+
+##### 生命周期、失败处理与验收
+
+1. 创建任务时取得 Workspace 对象；Agent env 可继续延迟到首次工具操作才创建实际沙箱。
+2. 工具通过统一接口执行。Web 的租约和取消检查仍由调用方控制并在适配器执行关键动作前落实，不能在迁移时丢失。
+3. 成功普通任务调用 export；本地和评测可以返回无额外导出。压缩不为导出创建沙箱，Web 产物发布与后端文件版本结算继续由外围负责。
+4. 成功、失败和取消均等待 close，关闭需支持重复调用。适配器回收自身持有的资源，不能删除调用方拥有的代码或快照目录。
+
+普通文件或命令错误继续作为工具结果反馈；已确认超时与执行结果不明分别处理。超时和取消需停止并回收已知执行，不能只停止等待。远程写入或命令结果不明时停止继续使用该环境；导出或清理失败不得被正常完成覆盖，不自动重做不明副作用。
+
+本轮验收覆盖三类环境的读、写、搜索和命令，以及路径越界、文件变化、输出截断、超时、取消和清理失败。相同工具应无需修改即可切换环境；评测无需专用命令工具；现有日志、审批、快照、回执及产物交付行为保持有效。迁移不改变业务数据库表或会话日志格式。
+
+代码入口：[工作区契约](../../src/omniassistant/contracts/workspace.py)、[本地工作区](../../src/omniassistant/services/workspace/local.py)、[Agent env 适配器](../../src/omniassistant/services/workspace/agent_env.py)、[评测工作区](../../src/omniassistant/services/workspace/evaluation.py)、[进程管理](../../src/omniassistant/services/workspace/process.py)、[评测入口](../../evaluation/agents/omniassistant_agent.py)。
+
+针对性验证见 [test_workspaces.py](../../tests/test_workspaces.py)；本地进程与 Agent env 故障回归分别在 test_tools、test_boundaries 和 test_agent_env 中。真实 Docker 验收在启动 Docker 后执行：
+
+```sh
+OMNI_WORKSPACE_DOCKER_TEST=1 uv run pytest -q tests/test_workspaces.py -k real_docker
+```
+
+验收默认使用 python:3.12 镜像，可通过 OMNI_EVAL_IMAGE 指定。此测试实际执行容器命令，并确认命令和文件工具使用同一检出目录。
 
 #### 8.4.3 Skills
 

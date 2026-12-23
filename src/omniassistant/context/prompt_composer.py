@@ -19,6 +19,13 @@ def compose_prompt(workspace: Path, environment: str) -> str:
         prompt += (
             f"\nWorkspace: {workspace}\nCommands run on the host, without sandbox isolation.\n"
         )
+    elif environment == "evaluation":
+        prompt += (
+            "\nFile tools edit the disposable local checkout. Commands run in a disposable "
+            "network-isolated Docker container with the same checkout mounted at /workspace. "
+            "Use workspace-relative paths. Changes are collected from the checkout by the "
+            "evaluator; no separate file export is needed.\n"
+        )
     else:
         prompt += (
             "\nTools use the sandbox workspace. Use relative paths and worker executables. "

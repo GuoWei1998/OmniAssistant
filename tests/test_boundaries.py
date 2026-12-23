@@ -11,6 +11,7 @@ from omniassistant.contracts.requests import TaskIntent
 from omniassistant.contracts.runs import RunConfig
 from omniassistant.errors import EventLogError, ModelError
 from omniassistant.events import RunEvents
+from omniassistant.services.workspace.local import LocalWorkspace
 from omniassistant.sessions.transcript import Session
 from omniassistant.tools import coding_tools
 from omniassistant.tools.base import Tool, parameters
@@ -33,7 +34,7 @@ def test_ordinary_tool_exception_does_not_abort_batch(tmp_path):
         executor = ToolScheduler(ToolExecutor(registry, Approval(), RunEvents(sink, "s", "r")))
         results = await executor.execute_batch(
             (call("broken", {}, "bad"), call("search_code", {"pattern": "anything"}, "good")),
-            ToolContext(tmp_path, "s", "r", 1, 1),
+            ToolContext(tmp_path, "s", "r", 1, 1, execution=LocalWorkspace(tmp_path)),
         )
         assert results[0].error_code == "tool_error"
         assert results[1].status == "ok"
@@ -73,7 +74,7 @@ def test_cancel_while_process_is_being_created(tmp_path, monkeypatch):
                         },
                     ),
                 ),
-                ToolContext(tmp_path, "s", "r", 1, 30),
+                ToolContext(tmp_path, "s", "r", 1, 30, execution=LocalWorkspace(tmp_path)),
             )
         )
         await asyncio.wait_for(spawned.wait(), 2)
