@@ -1,9 +1,14 @@
 """Permission policy decides eligibility; approval only resolves an ask decision."""
 
-from dataclasses import asdict, dataclass
+import asyncio
+import math
+import time
+from dataclasses import asdict, dataclass, replace
+from typing import Literal
 
 from omniassistant.contracts.permissions import Decision, PermissionRule, validate_rules
-from omniassistant.permissions.protocol import ApprovalHandler, ApprovalRequest
+from omniassistant.errors import EventLogError
+from omniassistant.permissions.protocol import ApprovalDecision, ApprovalHandler, ApprovalRequest
 
 
 @dataclass(frozen=True)
@@ -70,17 +75,64 @@ class PermissionService:
         }
 
 
+@dataclass(frozen=True)
+class ApprovalOutcome:
+    status: Literal["approved", "denied", "timeout", "unavailable", "invalid_response"]
+    deadline: float  # Process-local monotonic deadline; never restored from a log.
+
+    @property
+    def approved(self) -> bool:
+        return self.status == "approved"
+
+    @property
+    def expired(self) -> bool:
+        return time.monotonic() >= self.deadline
+
+
 class ApprovalService:
-    def __init__(self, handler: ApprovalHandler, events):
+    def __init__(self, handler: ApprovalHandler, events, *, timeout_s: float = 300):
+        if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("Approval timeout must be finite and positive.")
         self.handler = handler
         self.events = events
+        self.timeout_s = timeout_s
 
-    async def approve(self, request: ApprovalRequest) -> bool:
-        self.events.emit("approval.requested", asdict(request), request.step)
-        approved = await self.handler.approve(request) is True
+    def resolved(self, request, status):
         self.events.emit(
             "approval.resolved",
-            {"call_id": request.call_id, "approved": approved},
+            {
+                "call_id": request.call_id,
+                "approval_id": request.approval_id,
+                "approved": status == "approved",
+                "status": status,
+            },
             request.step,
         )
-        return approved
+
+    async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
+        deadline = time.monotonic() + self.timeout_s
+        request = replace(request, expires_at=time.time() + self.timeout_s)
+        self.events.emit("approval.requested", asdict(request), request.step)
+        try:
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                result = await self.handler.approve(request)
+            if time.monotonic() >= deadline:
+                status = "timeout"
+            elif isinstance(result, ApprovalDecision):
+                status = result.status
+            elif type(result) is bool:
+                status = "approved" if result else "denied"
+            else:
+                status = "invalid_response"
+        except asyncio.CancelledError:
+            self.resolved(request, "cancelled")
+            raise
+        except EventLogError:
+            raise
+        except TimeoutError:
+            status = "timeout"
+        except Exception:
+            # Do not expose callback exception text: connection errors may contain credentials.
+            status = "unavailable"
+        self.resolved(request, status)
+        return ApprovalOutcome(status, deadline)

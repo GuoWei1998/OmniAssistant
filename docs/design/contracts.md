@@ -107,7 +107,7 @@ data: {"version":1,"run_id":"...","seq":7,"type":"tool.finished","data":{"call_i
 | ToolResult | call_id、status、content、error_code、truncated、duration_ms |
 | ModelProvider | capabilities(model)、异步 complete(request) |
 | ExecutionWorkspace | normalize_path、prepare_command、read、read_for_write、exists、write、files、command、export、close |
-| ApprovalHandler | 异步 approve(ApprovalRequest) → bool，仅明确 true 表示批准 |
+| ApprovalHandler | 异步 approve(ApprovalRequest) → bool 或 ApprovalDecision；仅 true 或 approved 表示批准 |
 | PermissionRule | tool、decision（allow/ask/deny）、environment（默认星号） |
 | PermissionService | evaluate、replace_rules、snapshot；通过装配注入，不依赖 Web 接口 |
 
@@ -115,7 +115,9 @@ RunConfig 默认模型 deepseek-flash，max_steps 为 80，模型超时 60 秒�
 
 ResolvedConfig 包含 values（RunConfig）及 sources（逐字段来源），序列化为 {schema_version:1, values:{...}, sources:{...}}。TaskIntent 和 CompactIntent 的可选 configuration 携带该快照，其 values 必须与 config 一致；省略时所有来源记录为 caller。Web 的 config_snapshot 保留原模型与价格字段，新增 runtime_config；私有 Trace 的 run.started 与 Journal 的 started 均追加 configuration，日志格式版本保持为 1。连接凭据不进入快照，详细生效规则见 [Runtime 配置设计](agent-runtime.md#835-权限与审批permissionservice--approvalservice)。
 
-TaskIntent.permission_rules 为不可变 PermissionRule 元组，仅限制本次 Run；宿主和用户规则通过 PermissionService 注入。ApprovalRequest 在 call_id、tool_name、arguments、workspace、preview、step 之外，附带 policy_revision。ToolExecutor 在审批后复查修订号及预检内容，明确拒绝返回 policy_denied，批准失效返回 approval_stale。权限规则、修订号及 permission.evaluated 写入私有 Trace；公开事件沿用 tool.finished 的 status/error_code，MQ 和 Web 审批字段保持兼容。具体边界见 [权限设计](agent-runtime.md#835-权限与审批permissionservice--approvalservice)。
+TaskIntent.permission_rules 为不可变 PermissionRule 元组，仅限制本次 Run；宿主和用户规则通过 PermissionService 注入。ApprovalRequest 在 call_id、tool_name、arguments、workspace、preview、step 之外，附带 policy_revision、独立 approval_id 和 expires_at（宿主可见的 Unix 秒截止时间）。ToolExecutor 在审批后复查修订号及预检内容，明确拒绝返回 policy_denied，批准失效返回 approval_stale。权限规则、修订号及 permission.evaluated 写入私有 Trace；公开事件沿用 tool.finished 的 status/error_code，MQ 和 Web 审批字段保持兼容。具体边界见 [权限设计](agent-runtime.md#835-权限与审批permissionservice--approvalservice)。
+
+ApprovalService 返回 ApprovalOutcome，状态为 approved、denied、timeout、unavailable 或 invalid_response，附带仅供当前进程使用的单调时钟期限；不序列化成可恢复授权。审批超时返回 approval_timeout，回调故障返回 approval_unavailable，非法返回值对应 approval_invalid_response。默认期限 300 秒，由 QueryEngine 的宿主参数 approval_timeout_s 注入；Web 使用现有 APPROVAL_TIMEOUT_SECONDS。私有 approval.resolved 新增 status/approval_id，批准失效追加 approval.invalidated（call_id、approval_id、reason）；Web 公开事件仍沿用现有格式。
 
 CLI 命令由 [dispatcher.py](../../src/omniassistant/commands/dispatcher.py) 分发。当前注册项为 /new、/exit、/context、/status、/help、/resume、/config、/permissions，另有专用 /compact。未知命令报错。普通文本进入 TaskIntent，Web 文本不会经过此 Dispatcher。
 

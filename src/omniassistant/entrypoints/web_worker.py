@@ -31,6 +31,7 @@ from omniassistant.infrastructure.transport.worker_protocol import (
     uuid_key,
     verify_snapshot,
 )
+from omniassistant.permissions.protocol import ApprovalDecision
 from omniassistant.permissions.service import PermissionService
 from omniassistant.services.api.deepseek import DeepSeekProvider
 from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, transfer_paths
@@ -61,7 +62,7 @@ class Job:
 
     async def approve(self, request):
         await self.check()
-        approval = str(uuid4())
+        approval = request.approval_id
         await self.worker.publish(
             "approval",
             {
@@ -71,7 +72,12 @@ class Job:
                 "tool": request.tool_name,
                 "call_id": request.call_id,
                 "preview": redact(request.preview),
-                "deadline": int(time.time()) + self.worker.approval_timeout,
+                "deadline": int(
+                    min(
+                        request.expires_at or float("inf"),
+                        time.time() + self.worker.approval_timeout,
+                    )
+                ),
             },
         )
         while True:
@@ -83,7 +89,7 @@ class Job:
             if state == "cancelled":
                 raise asyncio.CancelledError
             if state == "timeout":
-                raise TimeoutError("Approval expired")
+                return ApprovalDecision("timeout")
             if state != "pending":
                 await self.check()
                 return state == "approved"
@@ -171,6 +177,7 @@ class Job:
             run_directory=self.directory.parent,
             execution_factory=workspace,
             permissions=PermissionService(host_rules=settings.permission_rules),
+            approval_timeout_s=self.worker.approval_timeout,
         )
         try:
             await self.check()

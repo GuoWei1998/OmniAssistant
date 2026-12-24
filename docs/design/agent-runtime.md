@@ -510,14 +510,30 @@ PermissionService 只返回 allow、ask 或 deny，以及策略修订号和判�
 
 例如，在 .env 或进程环境中将 OMNIASSISTANT_PERMISSION_RULES 配置为 JSON 数组：`[{"tool":"execute_command","decision":"deny","environment":"sandbox"}]`。重启 Worker 后，沙箱命令会直接得到 policy_denied；即使用户已打开自动审批，也不会生成这次工具审批。CLI 的 /permissions 可查看装配后的规则。规则内容独立于 RunConfig，不允许通过普通任务配置、AGENTS.md 或模型回复覆盖。
 
-##### 审批有效性、变更与失败
+##### 审批有效性、变更与失败（已实现）
 
-审批只覆盖一次工具调用的原始参数、预检内容及策略修订号。交给审批回调的参数是深拷贝，回调修改它不会改变实际执行参数。批准后需要重新检查：
+审批只覆盖一次工具调用的原始参数、预检内容及策略修订号。每次请求生成独立 approval_id，私有日志与 Web 审批记录沿用同一标识；不同工具调用不复用旧批准。交给审批回调的参数是深拷贝，回调修改它不会改变实际执行参数。批准后需要重新检查：
 
 - 当前为 deny：返回 denied / policy_denied，不执行工具。
 - 策略修订号变化，或原本 allow 的操作在执行前变成 ask：返回 denied / approval_stale。需要重新发起工具调用并取得新决定，不在执行器内部循环弹出审批。
 - 预检内容或文件指纹变化：返回 file_conflict，不按旧预览覆盖文件。
-- 回调拒绝、返回非布尔 true 或未能正常完成：不能进入工具执行。取消和异常沿用任务收尾流程。
+- 等待超过审批期限，或批准后在预检、执行入口等待期间过期：返回 timeout / approval_timeout，不执行工具。
+- 回调拒绝、异常或返回非法结果：不能进入工具执行，按下表区分原因。取消继续传播并结算取消结果，不转成普通审批拒绝。
+
+ApprovalService 将宿主返回的 bool 或 ApprovalDecision 归一为 ApprovalOutcome，不以字符串、数字等真值代替明确批准。等待和批准的有效期使用进程内单调时钟检查；expires_at 使用 Unix 秒传给宿主展示和 Web 后端，不从历史日志恢复可执行授权。
+
+| 场景 | 工具结果 | 运行规则 |
+| --- | --- | --- |
+| 用户拒绝 | denied / approval_denied | 保持当前文件，模型可解释或提出新操作 |
+| 审批等待到期、迟到批准或执行前过期 | timeout / approval_timeout | 与工具执行的 tool_timeout 分开，不执行操作 |
+| 回调或审批服务连接失败 | error / approval_unavailable | 不公开异常中的凭据或连接细节，不自动放行或自动重试审批 |
+| 回调返回非法类型 | denied / approval_invalid_response | 不将未知结果当作批准 |
+| 用户取消 | cancelled | 传播取消，完成批次结算与资源收尾 |
+| 审计日志失败 | 停止任务 | 不能当作普通网络故障继续执行 |
+
+默认审批期限为 300 秒；可信宿主可通过 QueryEngine 的 approval_timeout_s 注入。Web 沿用 Worker 的 APPROVAL_TIMEOUT_SECONDS（默认 300，范围 1–3600），同时约束本地等待和后端截止时间。该期限属于宿主审批控制，不是模型可覆盖的 RunConfig 字段；工具执行超时仍由 tool_timeout_s 控制。
+
+approval.resolved 记录用户或宿主的结果及 approval_id；批准随后因策略、文件或期限变化而不能使用时，追加 approval.invalidated 和原因。Web 后端保留“用户曾批准”的事实，工具结果说明实际未执行的原因，不能把用户批准直接当作工具已执行。后端已有到期扫描、重复决定幂等及冲突检查；到期或取消后的迟到批准返回 409。无需新增审批表或公开 API。
 
 宿主可通过 PermissionService.replace_rules 替换宿主或用户规则。变更后修订号递增，已经在等待的批准失效；任务规则在提交后不变。内置入口仍在启动时加载环境配置，没有远程热更新接口。检查落实到工具执行入口，不保证中止或回滚已经开始的命令，也不承诺跨进程原子撤权。
 
@@ -543,7 +559,7 @@ Plan 模式让 Agent 先读取和分析，再输出用户可审阅的实施计�
 | 4. 计划确认与执行 | 待实现：指定版本确认后创建新执行任务，失效计划不得执行 |
 | 5. 宿主交互 | 待实现：CLI 与 Web 展示生效配置、模式及计划确认状态，覆盖取消和重连 |
 
-代码入口：[配置服务](../../src/omniassistant/configuration/service.py)、[Backend 配置快照](../../backend/src/main/java/com/omniassistant/RunConfiguration.java)、[权限与审批服务](../../src/omniassistant/permissions/service.py)、[审批协议](../../src/omniassistant/permissions/protocol.py)。配置回归见 [test_configuration.py](../../tests/test_configuration.py)，权限回归见 [test_permissions.py](../../tests/test_permissions.py)，Web 自动审批边界见 [test_service_stack.py](../../tests/test_service_stack.py)。
+代码入口：[配置服务](../../src/omniassistant/configuration/service.py)、[Backend 配置快照](../../backend/src/main/java/com/omniassistant/RunConfiguration.java)、[权限与审批服务](../../src/omniassistant/permissions/service.py)、[审批协议](../../src/omniassistant/permissions/protocol.py)。配置回归见 [test_configuration.py](../../tests/test_configuration.py)，权限回归见 [test_permissions.py](../../tests/test_permissions.py)，审批生命周期见 [test_approval_lifecycle.py](../../tests/test_approval_lifecycle.py)，Web 自动审批及到期边界见 [test_service_stack.py](../../tests/test_service_stack.py)。
 
 #### 8.3.6 会话提交与恢复：SessionService / Transcript
 

@@ -49,6 +49,7 @@ class QueryEngine:
         sink_factory: Callable[[Path], EventSink],
         execution_factory: Callable[[Session, RunEvents], ExecutionWorkspace],
         permissions: PermissionService | None = None,
+        approval_timeout_s: float = 300,
     ):
         self.include_global_instructions = include_global_instructions
         self.run_directory = run_directory
@@ -60,6 +61,7 @@ class QueryEngine:
         self.registry.freeze()
         self.approval = approval
         self.permissions = permissions if permissions is not None else PermissionService()
+        self.approval_timeout_s = approval_timeout_s
         self.observer = observer
         self.sink_factory = sink_factory
         self.execution_factory = execution_factory
@@ -179,6 +181,7 @@ class QueryEngine:
                     events,
                     permissions=self.permissions,
                     task_rules=permission_rules,
+                    approval_timeout_s=self.approval_timeout_s,
                 )
             )
             context = self.context(session, config, execution.label)

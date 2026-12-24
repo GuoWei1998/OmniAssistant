@@ -59,12 +59,13 @@ class ToolExecutor:
         *,
         permissions: PermissionService | None = None,
         task_rules: tuple[PermissionRule, ...] = (),
+        approval_timeout_s: float = 300,
     ):
         validate_rules(task_rules)
         self.registry = registry
         self.policy = permissions if permissions is not None else PermissionService()
         self.task_rules = task_rules
-        self.approval = ApprovalService(approval, events)
+        self.approval = ApprovalService(approval, events, timeout_s=approval_timeout_s)
         self.events = events
 
     def settle(self, result: ToolResult, context: ToolContext):
@@ -90,9 +91,36 @@ class ToolExecutor:
         )
         return ToolResult(call.call_id, "denied", {"message": message}, code)
 
+    @staticmethod
+    def approval_failure(call, status):
+        messages = {
+            "denied": "Approval denied.",
+            "timeout": "Approval expired; request a new approval.",
+            "unavailable": "Approval service is unavailable; the operation was not executed.",
+            "invalid_response": "Approval returned an invalid decision; operation not executed.",
+        }
+        tool_status = "timeout" if status == "timeout" else "denied"
+        if status == "unavailable":
+            tool_status = "error"
+        return ToolResult(
+            call.call_id, tool_status, {"message": messages[status]}, f"approval_{status}"
+        )
+
     async def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
         self.events.emit("tool.called", asdict(call), context.step_id)
         started = time.monotonic()
+        authorization = None
+        request = None
+        entered_tool = False
+
+        def invalidate(code):
+            if authorization is not None and authorization.approved:
+                self.events.emit(
+                    "approval.invalidated",
+                    {"call_id": call.call_id, "approval_id": request.approval_id, "reason": code},
+                    context.step_id,
+                )
+
         try:
             tool = self.registry.get(call.name)
             if tool is None:
@@ -123,15 +151,16 @@ class ToolExecutor:
                     context.step_id,
                     reviewed.revision,
                 )
-                if not await self.approval.approve(request):
-                    return ToolResult(
-                        call.call_id, "denied", {"message": "Approval denied."}, "approval_denied"
-                    )
+                authorization = await self.approval.approve(request)
+                if not authorization.approved:
+                    return self.approval_failure(call, authorization.status)
                 approved_revision = reviewed.revision
                 after = self.permission(call, tool, context, "after_approval")
                 if after.decision == "deny":
+                    invalidate("policy_denied")
                     return self.denied(call)
                 if after.revision != approved_revision:
+                    invalidate("approval_stale")
                     return self.denied(call, "approval_stale")
                 async with asyncio.timeout(context.timeout_s):
                     current = await tool.prepare(arguments, context)
@@ -140,11 +169,16 @@ class ToolExecutor:
             await asyncio.sleep(0)
             verdict = self.permission(call, tool, context, "before_execute")
             if verdict.decision == "deny":
+                invalidate("policy_denied")
                 return self.denied(call)
             if (approved_revision is not None and verdict.revision != approved_revision) or (
                 verdict.decision == "ask" and approved_revision is None
             ):
+                invalidate("approval_stale")
                 return self.denied(call, "approval_stale")
+            if authorization is not None and authorization.expired:
+                invalidate("approval_timeout")
+                return self.approval_failure(call, "timeout")
             self.events.emit(
                 "tool.started",
                 {
@@ -159,11 +193,17 @@ class ToolExecutor:
                 call.name, context.environment, tool.requires_approval, self.task_rules
             )
             if current.decision == "deny":
+                invalidate("policy_denied")
                 return self.denied(call)
             if current != verdict:
+                invalidate("approval_stale")
                 return self.denied(call, "approval_stale")
+            if authorization is not None and authorization.expired:
+                invalidate("approval_timeout")
+                return self.approval_failure(call, "timeout")
             async with asyncio.timeout(context.timeout_s):
                 try:
+                    entered_tool = True
                     output = await tool.execute(arguments, context)
                 except (ToolError, EventLogError, TimeoutError, OSError, UnicodeError):
                     raise
@@ -181,6 +221,10 @@ class ToolExecutor:
                 output.truncated,
                 (time.monotonic() - started) * 1000,
             )
+        except asyncio.CancelledError:
+            if not entered_tool:
+                invalidate("cancelled")
+            raise
         except TimeoutError:
             return ToolResult(
                 call.call_id, "timeout", {"message": "Tool deadline exceeded."}, "tool_timeout"
@@ -188,6 +232,8 @@ class ToolExecutor:
         except ExecutionError:
             raise
         except ToolError as error:
+            if error.code == "file_conflict":
+                invalidate(error.code)
             return ToolResult(call.call_id, "error", {"message": str(error)}, error.code)
         except (OSError, UnicodeError) as error:
             return ToolResult(call.call_id, "error", {"message": str(error)[:1000]}, "io_error")

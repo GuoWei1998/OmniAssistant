@@ -363,6 +363,17 @@ def test_web_task_approval_export_and_replay(tmp_path):
             waiting = wait_for(lambda d: d.get("status") == "waiting_approval")
             expired = wait_for(lambda d: d.get("status") == "completed")
             assert expired["approvals"][0]["status"] == "timeout"
+            late = path + "/approvals/" + expired["approvals"][0]["id"]
+            assert c.post(late, headers=a, json={"approved": True}).status_code == 409
+            frames = c.get(path + "/events", headers=a).text
+            outcomes = [
+                json.loads(line[5:]) for line in frames.splitlines() if line.startswith("data:")
+            ]
+            assert any(
+                event["type"] == "tool.finished"
+                and event["data"].get("error_code") == "approval_timeout"
+                for event in outcomes
+            )
             assert writes.count(b"fixed") == 1
 
             path = new_run()
