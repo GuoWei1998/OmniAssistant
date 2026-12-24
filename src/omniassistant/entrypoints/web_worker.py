@@ -17,8 +17,8 @@ import httpx
 from omniassistant.application import execute
 from omniassistant.bootstrap import build_engine
 from omniassistant.config import Settings
+from omniassistant.configuration import ConfigService
 from omniassistant.contracts.requests import CompactIntent, TaskIntent
-from omniassistant.contracts.runs import RunConfig
 from omniassistant.errors import ExecutionError
 from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.infrastructure.transport.worker_protocol import (
@@ -106,9 +106,8 @@ class Job:
                 self.offset = stream.tell()
 
     async def execute(self, claim):
-        config = RunConfig(
-            model=claim["config"]["model_id"], context_limit=claim["config"]["default_limit"]
-        )
+        resolved = ConfigService.for_worker(claim["config"], self.worker.settings)
+        config = resolved.values
         compact = claim["kind"] == "compact"
         root = (
             self.worker.snapshots / uuid_key(claim["snapshot_id"])
@@ -128,8 +127,8 @@ class Job:
         provider = DeepSeekProvider(
             settings.api_key,
             settings.base_url,
-            thinking=settings.thinking,
-            context_window=claim["config"]["context_window"],
+            thinking=config.thinking,
+            context_window=config.context_window,
         )
         job = self
 
@@ -174,9 +173,9 @@ class Job:
         try:
             await self.check()
             intent = (
-                CompactIntent(claim["task"], config, self.run)
+                CompactIntent(claim["task"], config, self.run, resolved)
                 if compact
-                else TaskIntent(claim["task"], config, self.run)
+                else TaskIntent(claim["task"], config, self.run, resolved)
             )
             running = asyncio.create_task(execute(runtime, session, intent))
             try:

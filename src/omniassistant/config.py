@@ -1,9 +1,27 @@
-"""Environment settings stay at the application boundary, out of the runtime."""
+"""Connection settings and explicitly sourced runtime options at the host boundary."""
 
 import os
 from dataclasses import dataclass, field
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
+
+# Field -> (environment variable, conversion); connection secrets never enter RunConfig.
+RUNTIME_ENV = {
+    "model": ("OMNIASSISTANT_MODEL", str),
+    "context_window": ("OMNIASSISTANT_CONTEXT_WINDOW", int),
+    "thinking": ("OMNIASSISTANT_THINKING", bool),
+    "context_limit": ("OMNIASSISTANT_CONTEXT_LIMIT", int),
+    "compact_threshold": ("OMNIASSISTANT_COMPACT_THRESHOLD", float),
+    "retain_ratio": ("OMNIASSISTANT_RETAIN_RATIO", float),
+    "auto_compact": ("OMNIASSISTANT_AUTO_COMPACT", bool),
+    "max_steps": ("OMNIASSISTANT_MAX_STEPS", int),
+    "model_timeout_s": ("OMNIASSISTANT_MODEL_TIMEOUT", float),
+    "tool_timeout_s": ("OMNIASSISTANT_TOOL_TIMEOUT", float),
+    "max_output_tokens": ("OMNIASSISTANT_MAX_OUTPUT_TOKENS", int),
+    "max_retries": ("OMNIASSISTANT_MAX_RETRIES", int),
+    "max_file_bytes": ("OMNIASSISTANT_MAX_FILE_BYTES", int),
+    "max_result_bytes": ("OMNIASSISTANT_MAX_RESULT_BYTES", int),
+}
 
 
 @dataclass(frozen=True)
@@ -15,11 +33,12 @@ class Settings:
     thinking: bool = False
     agent_env_url: str = ""
     agent_env_token: str = field(default="", repr=False)
-
     context_limit: int = 200_000
     compact_threshold: float = 0.8
     retain_ratio: float = 0.2
     auto_compact: bool = True
+    run_overrides: tuple[tuple[str, object], ...] = field(default=(), repr=False)
+    sources: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     def context_options(self) -> dict:
         return {
@@ -27,26 +46,57 @@ class Settings:
             for key in ("context_limit", "compact_threshold", "retain_ratio", "auto_compact")
         }
 
+    def runtime_layers(self) -> list[tuple[str, dict]]:
+        defaults = Settings(api_key="")
+        sources = dict(self.sources)
+        values = dict(self.run_overrides)
+        for key in RUNTIME_ENV:
+            if hasattr(self, key):
+                value = getattr(self, key)
+                if key in sources or value != getattr(defaults, key):
+                    values[key] = value
+        return [(sources.get(key, "host"), {key: value}) for key, value in values.items()]
+
     @classmethod
     def load(cls, env_file: str = ".env") -> "Settings":
-        # Explicit path only: never search ancestors or the agent's target repository.
-        load_dotenv(env_file, override=False)
-        thinking = os.getenv("OMNIASSISTANT_THINKING", "false").lower()
-        if thinking not in {"true", "false"}:
-            raise ValueError("OMNIASSISTANT_THINKING must be true or false.")
-        auto = os.getenv("OMNIASSISTANT_AUTO_COMPACT", "true").lower()
-        if auto not in {"true", "false"}:
-            raise ValueError("OMNIASSISTANT_AUTO_COMPACT must be true or false.")
-        return cls(
-            context_limit=int(os.getenv("OMNIASSISTANT_CONTEXT_LIMIT", "200000")),
-            compact_threshold=float(os.getenv("OMNIASSISTANT_COMPACT_THRESHOLD", "0.8")),
-            retain_ratio=float(os.getenv("OMNIASSISTANT_RETAIN_RATIO", "0.2")),
-            auto_compact=auto == "true",
-            api_key=os.getenv("OMNIASSISTANT_API_KEY") or os.getenv("DEEPSEEK_API_KEY", ""),
-            base_url=os.getenv("OMNIASSISTANT_BASE_URL") or "https://api.deepseek.com",
-            model=os.getenv("OMNIASSISTANT_MODEL") or "deepseek-flash",
-            context_window=int(os.getenv("OMNIASSISTANT_CONTEXT_WINDOW") or "1000000"),
-            thinking=thinking == "true",
-            agent_env_url=os.getenv("OMNIASSISTANT_AGENT_ENV_URL", ""),
-            agent_env_token=os.getenv("OMNIASSISTANT_AGENT_ENV_TOKEN", ""),
+        # Explicit file only; no ancestor search, environment mutation or value interpolation.
+        local = dotenv_values(env_file, interpolate=False)
+        environment = dict(os.environ)
+
+        def value(key, default=""):
+            return environment[key] if key in environment else local.get(key) or default
+
+        configured = {}
+        sources = {}
+        for name, (key, convert) in RUNTIME_ENV.items():
+            if key not in environment and local.get(key) is None:
+                continue
+            raw = value(key)
+            if convert is bool:
+                if raw.lower() not in {"true", "false"}:
+                    raise ValueError(f"{key} must be true or false.")
+                converted = raw.lower() == "true"
+            else:
+                try:
+                    converted = convert(raw)
+                except (ValueError, TypeError) as error:
+                    raise ValueError(f"Invalid {key} value.") from error
+            configured[name] = converted
+            sources[name] = "environment" if key in environment else "dotenv"
+        primary = set(cls.__dataclass_fields__) - {"run_overrides", "sources"}
+        settings = cls(
+            api_key=value("OMNIASSISTANT_API_KEY") or value("DEEPSEEK_API_KEY"),
+            base_url=value("OMNIASSISTANT_BASE_URL", "https://api.deepseek.com"),
+            agent_env_url=value("OMNIASSISTANT_AGENT_ENV_URL"),
+            agent_env_token=value("OMNIASSISTANT_AGENT_ENV_TOKEN"),
+            **{key: val for key, val in configured.items() if key in primary},
+            run_overrides=tuple(
+                (key, val) for key, val in configured.items() if key not in primary
+            ),
+            sources=tuple(sources.items()),
         )
+        # Validate all execution fields even when the caller only asks to describe settings.
+        from omniassistant.configuration import ConfigService
+
+        ConfigService.for_host(settings)
+        return settings

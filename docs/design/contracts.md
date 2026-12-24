@@ -98,8 +98,8 @@ data: {"version":1,"run_id":"...","seq":7,"type":"tool.finished","data":{"call_i
 
 | 契约 | 字段或方法 |
 | --- | --- |
-| TaskIntent | task、config、可选 run_id |
-| CompactIntent | focus、config、可选 run_id |
+| TaskIntent | task、config、可选 run_id/configuration |
+| CompactIntent | focus、config、可选 run_id/configuration |
 | QueryEngine | submit(session,intent)、compact(session,intent)、cancel(run_id) |
 | RunResult | run_id、status、stop_reason、steps、usage、log_path、final_text、error、export_path、context_report |
 | Message | role、content、tool_calls、tool_call_id、provider_state |
@@ -109,7 +109,9 @@ data: {"version":1,"run_id":"...","seq":7,"type":"tool.finished","data":{"call_i
 | ExecutionWorkspace | normalize_path、prepare_command、read、read_for_write、exists、write、files、command、export、close |
 | ApprovalHandler | 异步 approve(ApprovalRequest) → bool |
 
-RunConfig 默认模型 deepseek-flash，max_steps 为 80，模型超时 60 秒，工具超时 30 秒，最大输出 8192 tokens，可重试次数 2。Web 根据 claim 指定模型和上下文限制，其他字段使用默认值。CLI 可通过参数覆盖部分字段。
+RunConfig 默认模型 deepseek-flash，max_steps 为 80，模型超时 60 秒，工具超时 30 秒，最大输出 8192 tokens，可重试次数 2。context_window 默认 1000000，thinking 默认 false。CLI 宿主默认步数为 20，可由环境变量及显式参数覆盖。Web 提交时冻结配置，Worker 使用 claim.config.runtime_config 恢复，不再用 Worker 默认值覆盖新任务。
+
+ResolvedConfig 包含 values（RunConfig）及 sources（逐字段来源），序列化为 {schema_version:1, values:{...}, sources:{...}}。TaskIntent 和 CompactIntent 的可选 configuration 携带该快照，其 values 必须与 config 一致；省略时所有来源记录为 caller。Web 的 config_snapshot 保留原模型与价格字段，新增 runtime_config；私有 Trace 的 run.started 与 Journal 的 started 均追加 configuration，日志格式版本保持为 1。连接凭据不进入快照，详细生效规则见 [Runtime 配置设计](agent-runtime.md#835-权限与审批permissionservice--approvalservice)。
 
 CLI 命令由 [dispatcher.py](../../src/omniassistant/commands/dispatcher.py) 分发。当前注册项为 /new、/exit、/context、/status、/help、/resume、/config、/permissions，另有专用 /compact。未知命令报错。普通文本进入 TaskIntent，Web 文本不会经过此 Dispatcher。
 

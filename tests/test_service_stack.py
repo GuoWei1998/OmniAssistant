@@ -449,3 +449,74 @@ def test_web_task_approval_export_and_replay(tmp_path):
         server.shutdown()
         server.server_close()
         log.close()
+
+
+def test_queued_configuration_is_frozen_before_worker_claim():
+    """The real Java submit/DB/claim path retains config after catalog edits."""
+    from omniassistant.config import Settings
+    from omniassistant.configuration import ConfigService
+
+    env = os.environ
+    with httpx.Client(
+        base_url=env["OMNI_TEST_BACKEND"] + "/api/v1", timeout=10, trust_env=False
+    ) as client:
+        credentials = {"username": "config-" + uuid4().hex, "password": "test-fixture-only"}
+        client.post("/auth/register", json=credentials).raise_for_status()
+        login = client.post("/auth/login", json=credentials)
+        login.raise_for_status()
+        user = {"Authorization": "Bearer " + login.json()["data"]["access_token"]}
+        login = client.post(
+            "/auth/login",
+            json={"username": env["ADMIN_USERNAME"], "password": env["ADMIN_PASSWORD"]},
+        )
+        login.raise_for_status()
+        admin = {"Authorization": "Bearer " + login.json()["data"]["access_token"]}
+        models = client.get("/admin/models", headers=admin)
+        models.raise_for_status()
+        model = next(row for row in models.json()["data"] if row["enabled"])
+        endpoint = "/admin/models/" + model["model_id"]
+        created = []
+
+        def submit():
+            workspace = client.post("/workspaces/default", headers=user)
+            workspace.raise_for_status()
+            result = client.post(
+                "/sessions/start",
+                headers={**user, "Idempotency-Key": uuid4().hex},
+                json={
+                    "workspace_id": workspace.json()["data"]["id"],
+                    "model_id": model["model_id"],
+                    "task": "Reply hello",
+                },
+            )
+            result.raise_for_status()
+            run = result.json()["data"]["run"]["run_id"]
+            created.append(run)
+            return run
+
+        def claim(run):
+            result = client.post(
+                env["OMNI_TEST_BACKEND"] + f"/internal/runs/{run}/claim",
+                headers={"X-Worker-Token": env["WORKER_TOKEN"]},
+                json={"attempt_id": str(uuid4()), "worker_id": "configuration-test"},
+            )
+            result.raise_for_status()
+            assert result.json()["granted"]
+            return result.json()["config"]
+
+        try:
+            first = submit()
+            updated = {**model, "default_limit": model["default_limit"] + 1000}
+            client.put(endpoint, headers=admin, json=updated).raise_for_status()
+            second = submit()
+            for run, limit in ((first, model["default_limit"]), (second, updated["default_limit"])):
+                snapshot = claim(run)
+                frozen = ConfigService.for_worker(snapshot, Settings(api_key="fixture"))
+                assert frozen.values.context_limit == limit
+                assert dict(frozen.sources)["context_limit"] == "model_config"
+                assert dict(frozen.sources)["model"] == "session"
+                assert "input_price_per_m" in snapshot
+        finally:
+            client.put(endpoint, headers=admin, json=model).raise_for_status()
+            for run in created:
+                client.post(f"/runs/{run}/cancel", headers=user).raise_for_status()

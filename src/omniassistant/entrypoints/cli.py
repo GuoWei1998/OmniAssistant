@@ -12,7 +12,8 @@ from omniassistant.application import execute
 from omniassistant.bootstrap import build_engine
 from omniassistant.commands.dispatcher import COMMANDS, CommandAction, dispatch
 from omniassistant.config import Settings
-from omniassistant.contracts.runs import RunConfig, RunResult
+from omniassistant.configuration import ConfigService
+from omniassistant.contracts.runs import RunResult
 from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.permissions.protocol import ApprovalRequest
 from omniassistant.services.api.deepseek import DeepSeekProvider
@@ -97,16 +98,20 @@ def show_result(result: RunResult, as_json: bool):
 
 async def run_cli(arguments: argparse.Namespace) -> int:
     settings = Settings.load(arguments.env_file)
-    if arguments.model:
-        settings = replace(settings, model=arguments.model)
-    config = RunConfig(
-        model=settings.model,
-        **settings.context_options(),
-        max_steps=arguments.max_steps,
-        model_timeout_s=arguments.model_timeout,
-        tool_timeout_s=arguments.tool_timeout,
-        max_output_tokens=arguments.max_output_tokens,
+    overrides = {
+        "model": arguments.model,
+        "max_steps": arguments.max_steps,
+        "model_timeout_s": arguments.model_timeout,
+        "tool_timeout_s": arguments.tool_timeout,
+        "max_output_tokens": arguments.max_output_tokens,
+    }
+    resolved = ConfigService.for_host(
+        settings,
+        host_defaults={"max_steps": 20},
+        request={name: value for name, value in overrides.items() if value is not None},
+        request_source="cli",
     )
+    config = resolved.values
     store = JournalRepository(arguments.workspace / ".omniassistant/sessions")
     session = (
         store.load(arguments.workspace, arguments.resume)
@@ -148,8 +153,8 @@ async def run_cli(arguments: argparse.Namespace) -> int:
     provider = DeepSeekProvider(
         settings.api_key,
         settings.base_url,
-        context_window=settings.context_window,
-        thinking=settings.thinking,
+        context_window=config.context_window,
+        thinking=config.thinking,
     )
     runtime = build_engine(
         provider,
@@ -193,12 +198,13 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                         case "help":
                             print(", ".join([*COMMANDS, "/compact"]), file=sys.stderr)
                         case "config":
-                            print(json.dumps(asdict(config)), file=sys.stderr)
+                            print(json.dumps(resolved.snapshot()), file=sys.stderr)
                         case "permissions":
                             print("File writes and commands require approval.", file=sys.stderr)
                     if arguments.task:
                         return exit_code
                     continue
+                intent = replace(intent, configuration=resolved)
                 result = await execute(runtime, session, intent)
             except (ValueError, OSError) as error:
                 if arguments.task:
@@ -240,10 +246,10 @@ def parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="Export a sandbox file after a completed run (repeatable)",
     )
-    result.add_argument("--max-steps", type=int, default=20)
-    result.add_argument("--model-timeout", type=float, default=60)
-    result.add_argument("--tool-timeout", type=float, default=30)
-    result.add_argument("--max-output-tokens", type=int, default=8192)
+    result.add_argument("--max-steps", type=int)
+    result.add_argument("--model-timeout", type=float)
+    result.add_argument("--tool-timeout", type=float)
+    result.add_argument("--max-output-tokens", type=int)
     result.add_argument("--json", action="store_true", help="Print RunResult as JSON on stdout")
     result.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return result

@@ -10,8 +10,8 @@ from pathlib import Path
 from omniassistant import __version__
 from omniassistant.bootstrap import build_engine
 from omniassistant.config import Settings
+from omniassistant.configuration import ConfigService
 from omniassistant.contracts.requests import TaskIntent
-from omniassistant.contracts.runs import RunConfig
 from omniassistant.infrastructure.trace.jsonl import JsonlEventSink
 from omniassistant.services.api.deepseek import DeepSeekProvider
 from omniassistant.services.workspace.evaluation import EvaluationWorkspace
@@ -27,6 +27,8 @@ class BenchmarkApproval:
 async def main():
     project = Path(__file__).resolve().parents[2]
     settings = Settings.load(str(project / ".env"))
+    resolved = ConfigService.for_host(settings)
+    config = resolved.values
     if sys.argv[1:] == ["--describe"]:
         if not settings.api_key:
             raise ValueError("Configure OMNIASSISTANT_API_KEY or DEEPSEEK_API_KEY")
@@ -39,10 +41,11 @@ async def main():
             json.dumps(
                 {
                     "version": __version__,
-                    "model": settings.model,
-                    "thinking": settings.thinking,
+                    "model": config.model,
+                    "thinking": config.thinking,
+                    "configuration": resolved.snapshot(),
                     **settings.context_options(),
-                    "context_window": settings.context_window,
+                    "context_window": config.context_window,
                     "image": os.environ.get("OMNI_EVAL_IMAGE", "python:3.12"),
                 }
             )
@@ -51,8 +54,8 @@ async def main():
     provider = DeepSeekProvider(
         settings.api_key,
         settings.base_url,
-        thinking=settings.thinking,
-        context_window=settings.context_window,
+        thinking=config.thinking,
+        context_window=config.context_window,
     )
     try:
         archive = Path(os.environ["OMNI_EVAL_LOG_DIR"])
@@ -74,7 +77,7 @@ async def main():
         )
         result = await runtime.submit(
             Session(Path.cwd()),
-            TaskIntent(task, RunConfig(model=settings.model, **settings.context_options())),
+            TaskIntent(task, config, configuration=resolved),
         )
         print(f"{result.run_id} {result.status} {result.stop_reason}", flush=True)
         # A budget-limited agent may still have produced a valid partial patch.

@@ -10,7 +10,7 @@ from omniassistant.context import ContextManager
 from omniassistant.context.instructions import load_instructions
 from omniassistant.contracts.messages import ModelProvider, Usage
 from omniassistant.contracts.requests import CompactIntent, TaskIntent
-from omniassistant.contracts.runs import RunConfig, RunResult
+from omniassistant.contracts.runs import ResolvedConfig, RunConfig, RunResult
 from omniassistant.contracts.workspace import ExecutionWorkspace
 from omniassistant.errors import (
     ContextLimitError,
@@ -69,7 +69,7 @@ class QueryEngine:
             )
         return ContextManager(
             session.workspace,
-            self.provider.capabilities(config.model).context_window,
+            min(self.provider.capabilities(config.model).context_window, config.context_window),
             environment=environment,
             session=session,
         )
@@ -85,10 +85,14 @@ class QueryEngine:
             self.observer(event)
 
     async def submit(self, session: Session, intent: TaskIntent) -> RunResult:
-        return await self._execute(session, intent.task, intent.config, intent.run_id, None)
+        return await self._execute(
+            session, intent.task, intent.config, intent.run_id, None, intent.configuration
+        )
 
     async def compact(self, session: Session, intent: CompactIntent) -> RunResult:
-        return await self._execute(session, "", intent.config, intent.run_id, intent.focus)
+        return await self._execute(
+            session, "", intent.config, intent.run_id, intent.focus, intent.configuration
+        )
 
     async def _execute(
         self,
@@ -97,7 +101,11 @@ class QueryEngine:
         config: RunConfig,
         run_id: str | None,
         compact_focus: str | None,
+        configuration: ResolvedConfig | None,
     ) -> RunResult:
+        configuration = configuration or ResolvedConfig.supplied(config)
+        if configuration.values != config:
+            raise ValueError("Execution configuration does not match its snapshot.")
         if self._active is not None:
             raise ValueError("This runtime already has an active run.")
         if not session.usable:
@@ -148,6 +156,7 @@ class QueryEngine:
                     "workspace": str(session.workspace),
                     "user_id": session.user_id,
                     "config": asdict(config),
+                    "configuration": configuration.snapshot(),
                     "environment": execution.label,
                 },
             )
@@ -155,7 +164,12 @@ class QueryEngine:
             context = self.context(session, config, execution.label)
             tools = self.registry.schemas()
             journal = SessionWrite(store, session)
-            history = journal.start(run_id, config.model, task if compact_focus is None else None)
+            history = journal.start(
+                run_id,
+                config.model,
+                task if compact_focus is None else None,
+                configuration=configuration.snapshot(),
+            )
             record = journal.record
 
             async def complete(request):

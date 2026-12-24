@@ -23,7 +23,9 @@ class SessionWrite:
     def record(self, kind, **fields):
         self.repository.append(self.session.session_id, kind, **fields)
 
-    def start(self, run_id: str, model: str, task: str | None) -> list[Message]:
+    def start(
+        self, run_id: str, model: str, task: str | None, *, configuration: dict | None = None
+    ) -> list[Message]:
         session = self.session
         additions = [Message("user", INTERRUPTED)] if session.interrupted else []
         if task is not None:
@@ -33,6 +35,7 @@ class SessionWrite:
             "started",
             run_id=run_id,
             model=model,
+            **({"configuration": configuration} if configuration is not None else {}),
             messages=[asdict(message) for message in [*initial, *additions]],
         )
         session.model = model

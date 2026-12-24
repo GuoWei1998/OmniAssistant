@@ -13,14 +13,16 @@ class Runs {
     final Db db;
     final FileVersions versions;
     final Realtime realtime;
+    final RunConfiguration configuration;
 
     @org.springframework.beans.factory.annotation.Value("${omni.lease-seconds:60}")
     int leaseSeconds;
 
-    Runs(Db db, Realtime realtime, FileVersions versions) {
+    Runs(Db db, Realtime realtime, FileVersions versions, RunConfiguration configuration) {
         this.db = db;
         this.versions = versions;
         this.realtime = realtime;
+        this.configuration = configuration;
     }
 
     static boolean active(Object status) {
@@ -101,7 +103,9 @@ class Runs {
                 .isEmpty()
         ) throw Db.conflict("Session unavailable");
         snapshot = versions.input((String)s.get("workspace_id"), Objects.toString(s.get("current_snapshot_id"), ""), snapshot);
-        var config = db.one("select * from model_configs where model_id=? and enabled", s.get("model_id"));
+        var config = configuration.capture(db.one(
+            "select * from model_configs where model_id=? and enabled", s.get("model_id")
+        ));
         var quota = db.one(
             """
             select daily_token_limit, (select coalesce(sum(coalesce(input_tokens,0)::bigint+coalesce(output_tokens,0)),0)
