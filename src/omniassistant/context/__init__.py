@@ -8,6 +8,7 @@ from omniassistant.context import compaction, pruning
 from omniassistant.context.budget import Budget, estimate, message_size, tail_start
 from omniassistant.context.prompt_composer import compose_prompt
 from omniassistant.contracts.messages import Message, ModelRequest
+from omniassistant.contracts.modes import RunMode, validate_mode
 from omniassistant.errors import ContextLimitError, ModelError
 from omniassistant.sessions.transcript import Session
 
@@ -20,14 +21,17 @@ class ContextManager:
         *,
         environment: str = "local",
         session: Session | None = None,
+        mode: RunMode = "execute",
     ):
+        validate_mode(mode)
         self.session = session or Session(workspace)
         self.workspace = workspace
         self.context_window = context_window
         self.environment = environment
+        self.mode = mode
 
     def prompt(self) -> str:
-        return compose_prompt(self.workspace, self.environment)
+        return compose_prompt(self.workspace, self.environment, mode=self.mode)
 
     def request(self, history, tools, config):
         system = Message("system", self.prompt() + "\n" + (self.session.instructions or ""))

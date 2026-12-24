@@ -6,6 +6,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
+from omniassistant.contracts.modes import RunMode, tool_available, validate_mode
 from omniassistant.contracts.permissions import Decision, PermissionRule, validate_rules
 from omniassistant.errors import EventLogError
 from omniassistant.permissions.protocol import ApprovalDecision, ApprovalHandler, ApprovalRequest
@@ -47,8 +48,12 @@ class PermissionService:
         environment: str,
         requires_approval: bool,
         task_rules: tuple[PermissionRule, ...] = (),
+        *,
+        mode: RunMode = "execute",
     ) -> PermissionVerdict:
         validate_rules(task_rules)
+        if not tool_available(mode, tool):
+            return PermissionVerdict("deny", self._revision, ("mode",))
         # Tool requirements are a floor: even an explicit allow cannot remove an ask.
         matches = [("tool", "ask" if requires_approval else "allow")]
         for source, rules in (("host", self._host), ("user", self._user), ("task", task_rules)):
@@ -59,11 +64,15 @@ class PermissionService:
         sources = tuple(dict.fromkeys(source for source, value in matches if value == decision))
         return PermissionVerdict(decision, self._revision, sources)
 
-    def snapshot(self, task_rules: tuple[PermissionRule, ...] = ()) -> dict:
+    def snapshot(
+        self, task_rules: tuple[PermissionRule, ...] = (), *, mode: RunMode = "execute"
+    ) -> dict:
+        validate_mode(mode)
         validate_rules(task_rules)
         return {
             "schema_version": 1,
             "revision": self._revision,
+            "mode": mode,
             "rules": {
                 source: [asdict(rule) for rule in rules]
                 for source, rules in (

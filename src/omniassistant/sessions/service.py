@@ -4,6 +4,7 @@ from dataclasses import asdict
 from typing import BinaryIO, Protocol
 
 from omniassistant.contracts.messages import Message
+from omniassistant.contracts.modes import RunMode, validate_mode
 from omniassistant.sessions.transcript import Session
 
 INTERRUPTED = "上次执行异常中断，工作区可能已被修改，请先检查状态。"
@@ -24,8 +25,15 @@ class SessionWrite:
         self.repository.append(self.session.session_id, kind, **fields)
 
     def start(
-        self, run_id: str, model: str, task: str | None, *, configuration: dict | None = None
+        self,
+        run_id: str,
+        model: str,
+        task: str | None,
+        *,
+        configuration: dict | None = None,
+        mode: RunMode = "execute",
     ) -> list[Message]:
+        validate_mode(mode)
         session = self.session
         additions = [Message("user", INTERRUPTED)] if session.interrupted else []
         if task is not None:
@@ -35,6 +43,7 @@ class SessionWrite:
             "started",
             run_id=run_id,
             model=model,
+            mode=mode,
             **({"configuration": configuration} if configuration is not None else {}),
             messages=[asdict(message) for message in [*initial, *additions]],
         )

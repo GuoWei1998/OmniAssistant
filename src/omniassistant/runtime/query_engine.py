@@ -9,6 +9,7 @@ from uuid import uuid4
 from omniassistant.context import ContextManager
 from omniassistant.context.instructions import load_instructions
 from omniassistant.contracts.messages import ModelProvider, Usage
+from omniassistant.contracts.modes import RunMode, tool_available
 from omniassistant.contracts.permissions import PermissionRule
 from omniassistant.contracts.requests import CompactIntent, TaskIntent
 from omniassistant.contracts.runs import ResolvedConfig, RunConfig, RunResult
@@ -26,6 +27,7 @@ from omniassistant.permissions.service import PermissionService
 from omniassistant.runtime.query_loop import query_loop
 from omniassistant.runtime.run_context import RunContext
 from omniassistant.services.api.model_gateway import ModelGateway
+from omniassistant.services.workspace.read_only import ReadOnlyWorkspace
 from omniassistant.sessions.service import SessionRepository, SessionWrite
 from omniassistant.sessions.transcript import Session
 from omniassistant.state.store import StateStore
@@ -68,7 +70,7 @@ class QueryEngine:
         self.state = StateStore()
         self._active: tuple[str, asyncio.Task] | None = None
 
-    def context(self, session, config, environment):
+    def context(self, session, config, environment, *, mode: RunMode = "execute"):
         if session.instructions is None:
             session.instructions = load_instructions(
                 session.workspace, self.include_global_instructions
@@ -78,6 +80,7 @@ class QueryEngine:
             min(self.provider.capabilities(config.model).context_window, config.context_window),
             environment=environment,
             session=session,
+            mode=mode,
         )
 
     def cancel(self, run_id: str) -> bool:
@@ -99,6 +102,7 @@ class QueryEngine:
             None,
             intent.configuration,
             intent.permission_rules,
+            intent.mode,
         )
 
     async def compact(self, session: Session, intent: CompactIntent) -> RunResult:
@@ -115,6 +119,7 @@ class QueryEngine:
         compact_focus: str | None,
         configuration: ResolvedConfig | None,
         permission_rules: tuple[PermissionRule, ...] = (),
+        mode: RunMode = "execute",
     ) -> RunResult:
         configuration = configuration or ResolvedConfig.supplied(config)
         if configuration.values != config:
@@ -162,6 +167,8 @@ class QueryEngine:
             sink = self.sink_factory(path)
             events = RunEvents(sink, session.session_id, run_id, self._observe)
             execution = self.execution_factory(session, events)
+            if mode == "plan":
+                execution = ReadOnlyWorkspace(execution)
             events.emit(
                 "run.started",
                 {
@@ -170,7 +177,8 @@ class QueryEngine:
                     "user_id": session.user_id,
                     "config": asdict(config),
                     "configuration": configuration.snapshot(),
-                    "permissions": self.permissions.snapshot(permission_rules),
+                    "permissions": self.permissions.snapshot(permission_rules, mode=mode),
+                    "mode": mode,
                     "environment": execution.label,
                 },
             )
@@ -182,16 +190,20 @@ class QueryEngine:
                     permissions=self.permissions,
                     task_rules=permission_rules,
                     approval_timeout_s=self.approval_timeout_s,
+                    mode=mode,
                 )
             )
-            context = self.context(session, config, execution.label)
-            tools = self.registry.schemas()
+            context = self.context(session, config, execution.label, mode=mode)
+            tools = tuple(
+                tool for tool in self.registry.schemas() if tool_available(mode, tool.name)
+            )
             journal = SessionWrite(store, session)
             history = journal.start(
                 run_id,
                 config.model,
                 task if compact_focus is None else None,
                 configuration=configuration.snapshot(),
+                mode=mode,
             )
             record = journal.record
 
@@ -233,7 +245,12 @@ class QueryEngine:
                     run_id,
                     execution,
                 )
-            if execution is not None and status == "completed" and compact_focus is None:
+            if (
+                execution is not None
+                and status == "completed"
+                and compact_focus is None
+                and mode == "execute"
+            ):
                 try:
                     exported = await execution.export(path.parent / "exports")
                 except ExecutionError:

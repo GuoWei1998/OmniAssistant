@@ -13,6 +13,8 @@ from omniassistant.bootstrap import build_engine
 from omniassistant.commands.dispatcher import COMMANDS, CommandAction, dispatch
 from omniassistant.config import Settings
 from omniassistant.configuration import ConfigService
+from omniassistant.contracts.modes import tool_available
+from omniassistant.contracts.requests import TaskIntent
 from omniassistant.contracts.runs import RunResult
 from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.permissions.protocol import ApprovalRequest
@@ -124,12 +126,12 @@ async def run_cli(arguments: argparse.Namespace) -> int:
     if not arguments.task and not sys.stdin.isatty():
         raise ValueError("Pass a task argument when stdin is not interactive.")
     manager_url = arguments.agent_env_url or settings.agent_env_url
-    mode = arguments.execution or ("sandbox" if manager_url else "local")
+    execution_mode = arguments.execution or ("sandbox" if manager_url else "local")
 
     def execution_factory(session, events):
         return LocalWorkspace(session.workspace)
 
-    if mode == "sandbox":
+    if execution_mode == "sandbox":
         if not manager_url:
             raise ValueError(
                 "Sandbox mode requires --agent-env-url or OMNIASSISTANT_AGENT_ENV_URL."
@@ -166,7 +168,7 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         permissions=PermissionService(host_rules=settings.permission_rules),
     )
     try:
-        runtime.context(session, config, mode)
+        runtime.context(session, config, execution_mode, mode=arguments.mode)
         if not arguments.task:
             print("OmniAssistant — /help for commands.", file=sys.stderr)
         exit_code = 0
@@ -188,21 +190,36 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                         case "resume":
                             session = store.load(arguments.workspace, intent.argument or "last")
                         case "context":
-                            report = runtime.context(session, config, mode)
+                            report = runtime.context(
+                                session, config, execution_mode, mode=arguments.mode
+                            )
                             value = report.report(
-                                session.history, runtime.registry.schemas(), config
+                                session.history,
+                                tuple(
+                                    tool
+                                    for tool in runtime.registry.schemas()
+                                    if tool_available(arguments.mode, tool.name)
+                                ),
+                                config,
                             )
                             print(json.dumps(value, indent=2), file=sys.stderr)
                         case "status":
                             value = runtime.state.select(asdict)
-                            value.update(session_id=session.session_id, usable=session.usable)
+                            value.update(
+                                session_id=session.session_id,
+                                usable=session.usable,
+                                mode=arguments.mode,
+                            )
                             print(json.dumps(value), file=sys.stderr)
                         case "help":
                             print(", ".join([*COMMANDS, "/compact"]), file=sys.stderr)
                         case "config":
                             print(json.dumps(resolved.snapshot()), file=sys.stderr)
                         case "permissions":
-                            print(json.dumps(runtime.permissions.snapshot()), file=sys.stderr)
+                            print(
+                                json.dumps(runtime.permissions.snapshot(mode=arguments.mode)),
+                                file=sys.stderr,
+                            )
                             print(
                                 "File writes and commands require approval; explicit deny wins.",
                                 file=sys.stderr,
@@ -211,6 +228,8 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                         return exit_code
                     continue
                 intent = replace(intent, configuration=resolved)
+                if isinstance(intent, TaskIntent):
+                    intent = replace(intent, mode=arguments.mode)
                 result = await execute(runtime, session, intent)
             except (ValueError, OSError) as error:
                 if arguments.task:
@@ -253,6 +272,12 @@ def parser() -> argparse.ArgumentParser:
         help="Export a sandbox file after a completed run (repeatable)",
     )
     result.add_argument("--max-steps", type=int)
+    result.add_argument(
+        "--mode",
+        choices=("execute", "plan"),
+        default="execute",
+        help="plan allows only reading/searching; returns a plan without execution",
+    )
     result.add_argument("--model-timeout", type=float)
     result.add_argument("--tool-timeout", type=float)
     result.add_argument("--max-output-tokens", type=int)

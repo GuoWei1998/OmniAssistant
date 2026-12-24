@@ -9,6 +9,7 @@ from dataclasses import asdict, replace
 from jsonschema import Draft202012Validator, ValidationError
 
 from omniassistant.contracts.messages import ToolCall
+from omniassistant.contracts.modes import RunMode, tool_available, validate_mode
 from omniassistant.contracts.permissions import PermissionRule, validate_rules
 from omniassistant.errors import EventLogError, ExecutionError, ToolError
 from omniassistant.events import RunEvents
@@ -60,11 +61,14 @@ class ToolExecutor:
         permissions: PermissionService | None = None,
         task_rules: tuple[PermissionRule, ...] = (),
         approval_timeout_s: float = 300,
+        mode: RunMode = "execute",
     ):
+        validate_mode(mode)
         validate_rules(task_rules)
         self.registry = registry
         self.policy = permissions if permissions is not None else PermissionService()
         self.task_rules = task_rules
+        self.mode = mode
         self.approval = ApprovalService(approval, events, timeout_s=approval_timeout_s)
         self.events = events
 
@@ -73,7 +77,7 @@ class ToolExecutor:
 
     def permission(self, call, tool, context, stage):
         verdict = self.policy.evaluate(
-            call.name, context.environment, tool.requires_approval, self.task_rules
+            call.name, context.environment, tool.requires_approval, self.task_rules, mode=self.mode
         )
         self.events.emit(
             "permission.evaluated",
@@ -89,6 +93,10 @@ class ToolExecutor:
             if code == "policy_denied"
             else "Approval is no longer valid; retry for a new decision."
         )
+        if code == "plan_read_only":
+            message = (
+                "Plan mode permits only read_file and search_code. This operation was not executed."
+            )
         return ToolResult(call.call_id, "denied", {"message": message}, code)
 
     @staticmethod
@@ -133,6 +141,10 @@ class ToolExecutor:
                     "invalid_arguments", "Arguments do not match the tool schema."
                 ) from error
             # Deny before preflight: a remote write preview may create/upload a sandbox.
+            # Keep the mode floor at the execution boundary, even with an injected policy.
+            if not tool_available(self.mode, call.name):
+                self.permission(call, tool, context, "before_prepare")
+                return self.denied(call, "plan_read_only")
             if self.permission(call, tool, context, "before_prepare").decision == "deny":
                 return self.denied(call)
             async with asyncio.timeout(context.timeout_s):
@@ -190,7 +202,11 @@ class ToolExecutor:
             )
             # Presentation callbacks may revoke policy synchronously during event emission.
             current = self.policy.evaluate(
-                call.name, context.environment, tool.requires_approval, self.task_rules
+                call.name,
+                context.environment,
+                tool.requires_approval,
+                self.task_rules,
+                mode=self.mode,
             )
             if current.decision == "deny":
                 invalidate("policy_denied")

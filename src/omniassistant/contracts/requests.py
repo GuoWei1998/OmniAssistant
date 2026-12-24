@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from omniassistant.contracts.modes import RunMode, validate_mode
 from omniassistant.contracts.permissions import PermissionRule, validate_rules
 from omniassistant.contracts.runs import ResolvedConfig, RunConfig
 
@@ -13,9 +14,11 @@ class TaskIntent:
     run_id: str | None = None
     configuration: ResolvedConfig | None = None
     permission_rules: tuple[PermissionRule, ...] = ()
+    mode: RunMode = "execute"
 
     def __post_init__(self):
         validate_rules(self.permission_rules)
+        validate_mode(self.mode)
 
 
 @dataclass(frozen=True)
