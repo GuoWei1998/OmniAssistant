@@ -86,6 +86,7 @@ class AgentEnvWorkspace:
         client: httpx.AsyncClient | None = None,
     ):
         self.manager_url = http_base(manager_url)
+        self.input_identity = f"sandbox:{self.manager_url}:{workspace.resolve()}"
         self.workspace = workspace
         self.events = events
         self.uploads = uploads

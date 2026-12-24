@@ -12,7 +12,7 @@ from test_agent_env import MANAGER, AgentEnvFixture
 from omniassistant.bootstrap import build_engine
 from omniassistant.contracts.messages import ToolSchema
 from omniassistant.contracts.permissions import PermissionRule
-from omniassistant.contracts.requests import TaskIntent
+from omniassistant.contracts.requests import ConfirmPlanIntent, TaskIntent
 from omniassistant.contracts.runs import RunConfig
 from omniassistant.errors import ToolError
 from omniassistant.events import RunEvents
@@ -176,6 +176,7 @@ def test_read_only_workspace_blocks_mutations_even_without_tool_executor(tmp_pat
 
 def test_plan_mode_does_not_leak_into_later_explicit_execute_run(tmp_path):
     provider = FakeProvider(
+        response(call("search_code", {"pattern": "anything"})),
         response(text="Plan: create x"),
         response(call("write_file", {"path": "x", "content": "executed"})),
         response(text="done"),
@@ -185,15 +186,16 @@ def test_plan_mode_does_not_leak_into_later_explicit_execute_run(tmp_path):
     session = Session(tmp_path)
 
     async def scenario():
-        await engine.submit(session, TaskIntent("plan", RunConfig(), mode="plan"))
+        planned = await engine.submit(session, TaskIntent("plan", RunConfig(), mode="plan"))
         assert not (tmp_path / "x").exists()
-        await engine.submit(session, TaskIntent("explicit new execute request", RunConfig()))
+        result = await engine.confirm_plan(session, ConfirmPlanIntent(planned.plan, RunConfig()))
+        assert result.status == "completed", result.error
 
     asyncio.run(scenario())
     assert (tmp_path / "x").read_text() == "executed"
     assert len(approval.requests) == 1
-    assert "Current run mode: EXECUTE" in provider.requests[1].messages[0].content
-    assert "execute_command" in {tool.name for tool in provider.requests[1].tools}
+    assert "Current run mode: EXECUTE" in provider.requests[2].messages[0].content
+    assert "execute_command" in {tool.name for tool in provider.requests[2].tools}
 
 
 @pytest.mark.parametrize("mode", [None, "PLAN", "yolo", "", True])

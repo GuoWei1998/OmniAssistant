@@ -5,6 +5,7 @@ from typing import BinaryIO, Protocol
 
 from omniassistant.contracts.messages import Message
 from omniassistant.contracts.modes import RunMode, validate_mode
+from omniassistant.plans import PlanService
 from omniassistant.sessions.transcript import Session
 
 INTERRUPTED = "上次执行异常中断，工作区可能已被修改，请先检查状态。"
@@ -35,6 +36,7 @@ class SessionWrite:
     ) -> list[Message]:
         validate_mode(mode)
         session = self.session
+        PlanService.supersede(session, self)
         additions = [Message("user", INTERRUPTED)] if session.interrupted else []
         if task is not None:
             additions.append(Message("user", task))
@@ -48,6 +50,7 @@ class SessionWrite:
             messages=[asdict(message) for message in [*initial, *additions]],
         )
         session.model = model
+        session.run_sequence += 1
         session.interrupted = False
         session.history.extend(additions)
         return session.history

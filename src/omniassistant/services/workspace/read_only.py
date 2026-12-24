@@ -15,6 +15,10 @@ class ReadOnlyWorkspace:
     def label(self) -> str:
         return self._workspace.label
 
+    @property
+    def input_identity(self) -> str:
+        return self._workspace.input_identity
+
     def normalize_path(self, path: str, *, allow_root: bool = False) -> str:
         return self._workspace.normalize_path(path, allow_root=allow_root)
 

@@ -99,9 +99,10 @@ data: {"version":1,"run_id":"...","seq":7,"type":"tool.finished","data":{"call_i
 | 契约 | 字段或方法 |
 | --- | --- |
 | TaskIntent | task、config、可选 run_id/configuration/permission_rules/mode；mode 默认 execute |
+| ConfirmPlanIntent | plan（PlanRef）、config、可选 run_id/configuration/permission_rules；只供可信宿主确认入口使用 |
 | CompactIntent | focus、config、可选 run_id/configuration |
-| QueryEngine | submit(session,intent)、compact(session,intent)、cancel(run_id) |
-| RunResult | run_id、status、stop_reason、steps、usage、log_path、final_text、error、export_path、context_report |
+| QueryEngine | submit、compact、confirm_plan、get_plan、revise_plan、reject_plan、cancel |
+| RunResult | run_id、status、stop_reason、steps、usage、log_path、final_text、error、export_path、context_report、plan（可选 PlanRef）、plan_status |
 | Message | role、content、tool_calls、tool_call_id、provider_state |
 | ToolCall | call_id、name、arguments_json |
 | ToolResult | call_id、status、content、error_code、truncated、duration_ms |
@@ -119,12 +120,14 @@ TaskIntent.permission_rules 为不可变 PermissionRule 元组，仅限制本次
 
 ApprovalService 返回 ApprovalOutcome，状态为 approved、denied、timeout、unavailable 或 invalid_response，附带仅供当前进程使用的单调时钟期限；不序列化成可恢复授权。审批超时返回 approval_timeout，回调故障返回 approval_unavailable，非法返回值对应 approval_invalid_response。默认期限 300 秒，由 QueryEngine 的宿主参数 approval_timeout_s 注入；Web 使用现有 APPROVAL_TIMEOUT_SECONDS。私有 approval.resolved 新增 status/approval_id，批准失效追加 approval.invalidated（call_id、approval_id、reason）；Web 公开事件仍沿用现有格式。
 
-TaskIntent.mode 仅接受 execute 或 plan，由可信宿主在提交时固定。Plan 只向模型提供 read_file/search_code，执行器对其他工具返回 plan_read_only，ReadOnlyWorkspace 同时拒绝写入和命令，成功时不导出文件。Trace 的 run.started、权限快照和 Journal 的 started 均追加 mode，旧日志仍可重放。CLI 用 --mode plan 选择该模式；当前 Web HTTP／MQ 尚不传递模式，既有 Web 与评测入口保持 execute。计划确认、版本和执行关联后续提供。
+TaskIntent.mode 仅接受 execute 或 plan，由可信宿主在提交时固定。Plan 只向模型提供 read_file/search_code，执行器对其他工具返回 plan_read_only，ReadOnlyWorkspace 同时拒绝写入和命令，成功时不导出文件。Trace 的 run.started、权限快照和 Journal 的 started 均追加 mode，旧日志仍可重放。CLI 用 --mode plan 选择该模式；当前 Web HTTP／MQ 尚不传递模式，既有 Web 与评测入口保持 execute。计划由 Journal 的 plan 记录持久化。ConfirmPlanIntent 只接受明确版本，检查后绑定新 Execute Run；普通 TaskIntent 不得绕过未确认或已失效计划。Web 接入后续提供。
 
-CLI 命令由 [dispatcher.py](../../src/omniassistant/commands/dispatcher.py) 分发。当前注册项为 /new、/exit、/context、/status、/help、/resume、/config、/permissions，另有专用 /compact。未知命令报错。普通文本进入 TaskIntent，Web 文本不会经过此 Dispatcher。
+CLI 命令由 [dispatcher.py](../../src/omniassistant/commands/dispatcher.py) 分发。当前注册项为 /new、/exit、/context、/status、/help、/resume、/config、/permissions，另有专用 /compact、/approve-plan；/plan 查看版本，/revise-plan 修改正文，/reject-plan 拒绝版本。未知命令报错。普通文本进入 TaskIntent，Web 文本不会经过此 Dispatcher。
 
 
 ### ExecutionWorkspace
+
+ExecutionWorkspace 新增 input_identity，供计划核验执行环境身份：适配器提供稳定标识，持久化时只保存摘要。PlanInputs 保存读取文件摘要、目录枚举和存在性结果，ConfirmPlanIntent 校验后只消费一次。
 
 每个 Run 注入一个执行环境对象，ToolContext.execution 为必填关键字参数。QueryEngine 只接收工厂；默认装配提供 LocalWorkspace，Web 使用 AgentEnvWorkspace，评测使用 EvaluationWorkspace。
 
@@ -141,7 +144,7 @@ CLI 命令由 [dispatcher.py](../../src/omniassistant/commands/dispatcher.py) �
 | export(destination) | 返回导出目录或 None；本地及评测不复制额外产物，Agent env 按上传和导出策略交付 |
 | close() | 回收该对象持有的资源，允许重复调用，不删除调用方的代码目录 |
 
-Plan 使用同一协议的 ReadOnlyWorkspace 包装器；read_for_write、prepare_command、write、command 抛出 plan_read_only，export 返回 None，close 仍委托底层环境。
+Plan 使用继承 ReadOnlyWorkspace 的 PlanningWorkspace 收集依赖；read_for_write、prepare_command、write、command 抛出 plan_read_only，export 返回 None，close 仍委托底层环境。ConfirmedPlanWorkspace 在首次写入／命令前复核已确认版本，失效时以 plan_stale 停止执行。
 
 普通工具失败沿用 ToolError，超时使用 TimeoutError；无法安全继续或确认清理时使用 ExecutionError，由 Runtime 停止任务。Agent env 仍通过单独 HTTP 协议调用，Python 接口统一不改变其服务端协议。原子替换与远程 HTTP 写入具有不同能力，不承诺跨环境原子条件写入。
 

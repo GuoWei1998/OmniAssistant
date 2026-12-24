@@ -234,11 +234,17 @@ class Runs {
     }
 
     void closeApprovals(String id) {
-        var cancelled = db.rows(
-            "update tool_approvals set status='cancelled',decided_at=now() where run_id=? and status='pending' returning id", id
+        var closed = db.rows(
+            """
+            update tool_approvals
+            set status=case when expires_at<=now() then 'timeout' else 'cancelled' end,
+                decided_at=now()
+            where run_id=? and status='pending'
+            returning id,status
+            """, id
         );
-        for (var row : cancelled) {
-            event(id, "decision:" + row.get("id"), "approval.resolved", Map.of("approval_id", row.get("id"), "status", "cancelled"));
+        for (var row : closed) {
+            event(id, "decision:" + row.get("id"), "approval.resolved", Map.of("approval_id", row.get("id"), "status", row.get("status")));
         }
     }
 

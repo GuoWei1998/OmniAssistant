@@ -15,6 +15,7 @@ class CommandOutput:
 
 class ExecutionWorkspace(Protocol):
     label: str
+    input_identity: str
 
     def normalize_path(self, path: str, *, allow_root: bool = False) -> str: ...
     async def prepare_command(self, cwd: str) -> str: ...

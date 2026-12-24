@@ -3,6 +3,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from omniassistant.contracts.messages import Message, Usage
+from omniassistant.contracts.plans import PlanVersion
 
 
 @dataclass
@@ -19,6 +20,8 @@ class Session:
     last_estimate: int | None = None
     interrupted: bool = False
     journal_size: int = 0
+    run_sequence: int = 0
+    plans: dict[tuple[str, int], PlanVersion] = field(default_factory=dict)
 
     def __post_init__(self):
         self.history = list(self.history)

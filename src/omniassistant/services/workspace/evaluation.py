@@ -17,6 +17,7 @@ class EvaluationWorkspace:
     def __init__(self, root: Path, image: str = "python:3.12"):
         self.local = LocalWorkspace(root)
         self.image = image
+        self.input_identity = f"evaluation:{self.local.root}:{image}"
         self._containers: set[str] = set()
         self._control = ProcessRunner()
         self._broken = False

@@ -5,6 +5,7 @@
 | 数据 | 权威写入方 | 存储 |
 | --- | --- | --- |
 | 用户、项目、Web Session、Run、审批、公开事件 | Java Backend | PostgreSQL |
+| 计划版本、读取依赖、确认状态及执行 Run 关联 | PlanService，经 SessionWrite 单写提交 | Session.plans 视图及同一 Journal 的 plan 记录；目前用于 Runtime／CLI |
 | 有效模型历史、摘要和恢复标记 | Python SessionWrite | Session 对象及追加 Journal |
 | Run 当前步数和累计模型用量 | QueryEngine / QueryLoop | RunContext，结束时形成 RunResult |
 | RunView | StateStore reducer | 可重建的进程内状态 |
@@ -248,7 +249,11 @@ Docker 卷是容器使用的持久存储空间。`snapshots` 和 `artifacts` 是
 | /data/snapshots/<snapshot_id>/ | 不可变文件内容，Backend 与 Worker 共享 |
 | /data/artifacts/<run_id>/ | 每轮可下载的产物内容 |
 
-Journal schema_version=1，type 可为 started、messages、prune、compact、finished。started 固定模型并追加问题；messages 追加完整模型/工具批次；prune 记录替换项；compact 记录被替换前缀长度和摘要；finished 记录最后用量。摘要原文和旧输出仍可在之前的日志记录里恢复。
+Journal schema_version=1，type 可为 started、messages、prune、compact、finished、plan。started 固定模型并追加问题；messages 追加完整模型/工具批次；prune 记录替换项；compact 记录被替换前缀长度和摘要；finished 记录最后用量。摘要原文和旧输出仍可在之前的日志记录里恢复。
+
+plan 记录保存一份完整 PlanVersion：计划 ID／版本、正文、生成 Run、所有者、上下文修订与摘要、指令／运行配置／权限摘要、读取依赖、状态、失效原因和执行 Run ID。Session.run_sequence 按 started 记录递增，Session.plans 按同一计划版本的最后一条记录重建。状态变化继续追加，不删除旧正文或旧版本。
+
+计划确认在同一会话锁内追加 approved 和 execution_run_id，然后开始新 Execute Run；该版本从此不能再次消费，即使随后崩溃。没有对应的新数据库表，也不能将 tool_approvals 当作计划确认表。新版读取旧日志无需改写；旧代码不认识 plan 记录，回退需使用匹配代码和日志备份。
 
 Receipt 为 {"schema_version":1,"attempt_id":"...","result":{...}}，先写临时文件、fsync、原子替换并同步目录。它承担结果重发。sandbox.json 保存已知沙箱标识，失联时用于清理。owner.lock 和会话 flock 分别限制同 Run 及同 Session 的并发写入。
 

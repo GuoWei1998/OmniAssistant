@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass, fields
 from typing import Literal
 
 from omniassistant.contracts.messages import Usage
+from omniassistant.contracts.plans import PlanRef
 
 RunStatus = Literal["completed", "failed", "cancelled", "limited"]
 
@@ -122,3 +123,5 @@ class RunResult:
     error: str | None = None
     export_path: str | None = None
     context_report: dict | None = None
+    plan: PlanRef | None = None
+    plan_status: str | None = None

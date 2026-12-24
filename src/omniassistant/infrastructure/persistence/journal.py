@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from omniassistant.contracts.messages import Message, ToolCall, Usage
+from omniassistant.contracts.plans import decode_plan
 from omniassistant.errors import EventLogError
 from omniassistant.sessions.transcript import Session
 
@@ -93,6 +94,7 @@ class JournalRepository:
     def apply(session, record):
         kind = record["type"]
         if kind == "started":
+            session.run_sequence += 1
             session.model = record["model"]
             session.interrupted = True
         if kind in {"started", "messages"}:
@@ -105,5 +107,8 @@ class JournalRepository:
         elif kind == "finished":
             session.interrupted = False
             session.last_usage = Usage(**record["last_usage"])
+        elif kind == "plan":
+            plan = decode_plan(record["plan"])
+            session.plans[(plan.plan_id, plan.version)] = plan
         else:
             raise ValueError("Unknown journal record.")

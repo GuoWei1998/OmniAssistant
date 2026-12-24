@@ -253,7 +253,7 @@ Agent env 在首次需要文件或已批准命令时创建沙箱，同一任务�
 
 | 记录 | 内容与用途 | 是否作为恢复依据 |
 | --- | --- | --- |
-| 会话追加日志 | 开始、消息批次、工具结果清理、摘要及结束转换，格式版本为 1 | 重放得到有效历史；旧记录保留 |
+| 会话追加日志 | 开始、消息批次、工具结果清理、摘要及结束转换，格式版本为 1；含计划版本与状态 | 重放得到有效历史和计划视图；旧记录保留 |
 | 私有执行日志 | 模型请求与响应、步骤、工具和上下文事件 | 用于排查及执行进程的公开事件重放，不自动重做工具 |
 | 内存进度投影 | 任务 ID、状态、步数及修订号 | 仅供当前实例查询，不是持久状态仓库 |
 | 执行进程完成回执 | 已完成任务及待重发结果 | 由 Web 执行进程用于重复投递恢复，不属于会话消息 |
@@ -307,7 +307,7 @@ Agent env 在首次需要文件或已批准命令时创建沙箱，同一任务�
 | Python 会话默认用户为 local | Web 执行进程未注入真实用户 ID，真实归属以后端为准；不可用私有日志默认用户字段做 Web 授权 |
 | 上下文 token 为估算，摘要可能丢失细节 | 保留原始日志并用真实用量校准，硬限仍可能触发 |
 | 进度存储只含少量内存状态 | 未投影配置、权限或审批，不应当作完整任务服务 |
-| 扩展机制尚未实现 | 无完整命令规格、动态配置编辑、能力刷新、任务 DAG、子 Agent、MCP/LSP、插件、Hooks、计划确认执行或 Remote |
+| 扩展机制尚未实现 | 无完整命令规格、动态配置编辑、能力刷新、任务 DAG、子 Agent、MCP/LSP、插件、Hooks、Web 计划确认交互或 Remote |
 
 仓库中的 humanizer 是开发文档协作 Skill，产品 Runtime 当前不加载 Skills。命令行斜杠命令由自身分发，Web 不经过这条命令路径。
 
@@ -467,7 +467,7 @@ flowchart TD
     Recheck --> Execute[工具执行 → ExecutionWorkspace]
 ```
 
-上图包含当前权限流程及后续计划确认流程。Plan 只读运行已实现，计划批准与执行任务关联仍待实现。PermissionService 已合并工具基础要求及宿主、用户、任务规则；ApprovalService 只为 ask 记录请求、等待宿主决定，仅返回明确的 true 才视为批准。ToolExecutor 在预检前、审批前后和执行入口检查权限，并在批准后重新预检、比较指纹。Web 审批的授权、状态和持久化归后端，Runtime 不保存第二套权威决定。
+上图包含当前权限流程及后续计划确认流程。Plan 只读运行已实现，Runtime／CLI 已支持计划版本确认及执行任务关联，Web 接入仍待实现。PermissionService 已合并工具基础要求及宿主、用户、任务规则；ApprovalService 只为 ask 记录请求、等待宿主决定，仅返回明确的 true 才视为批准。ToolExecutor 在预检前、审批前后和执行入口检查权限，并在批准后重新预检、比较指纹。Web 审批的授权、状态和持久化归后端，Runtime 不保存第二套权威决定。
 
 ##### 配置来源与生效时间（第一步，已实现）
 
@@ -546,25 +546,66 @@ Plan 模式让 Agent 先读取和分析，再输出用户可审阅的实施计�
 
 Plan 使用不可变的 TaskIntent.mode，取值为 plan 或 execute，默认 execute。它由可信宿主选择，不放入可合并的 RunConfig，也不从 AGENTS.md、用户问题或模型回复推断。一次 Run 内保持不变，没有模型可调用的退出 Plan 工具。
 
-当前入口为 Runtime API 和 CLI。命令示例：`uv run omniassistant --workspace ./ --mode plan "分析文件修改方案，只输出计划"`。该进程中的后续普通提问也使用 plan；/status 和 /permissions 展示模式。新启动或恢复会话时仍需显式传入 --mode plan，历史模式只用于审计，不覆盖本次宿主选择。Web HTTP、Worker 任务提交和页面模式切换尚未接入，Web 及评测现有入口继续默认 execute。
+当前入口为 Runtime API 和 CLI。命令示例：`uv run omniassistant --workspace ./ --mode plan "分析文件修改方案，只输出计划"`。该进程中的后续普通提问也使用 plan；/status 和 /permissions 展示模式。新启动或恢复会话时仍需显式传入 --mode plan，历史模式只用于审计，不覆盖本次宿主选择；已有待确认计划时，直接 Execute 会被阻止，必须明确确认版本。Web HTTP、Worker 任务提交和页面模式切换尚未接入，Web 及评测现有入口继续默认 execute。
 
 执行限制由三处落实：
 
 1. PromptComposer 使用独立 Plan 系统提示；本次模型请求只包含 read_file、search_code 的工具定义。回复应包含拟改内容、影响文件、风险和验证步骤，不写计划文件、不声称测试已执行。
 2. PermissionService 将模式限制作为权限下限；ToolExecutor 在预检前独立检查工具白名单。写文件、执行命令以及未列入白名单的新工具均返回 denied / plan_read_only，不请求审批。宿主 allow、自动审批或模型伪造调用不能放宽此限制；读取和搜索仍受宿主、用户及任务的其他规则约束。
-3. QueryEngine 用 ReadOnlyWorkspace 包装本次执行环境。包装器允许读取、存在性检查和枚举，拒绝写前读取、写入、命令预检和命令执行；即使某个读取工具误调用写接口，也会被阻止。成功的 Plan 不导出文件产物，包装器的 export 也返回 None，结束时仍关闭底层环境。
+3. QueryEngine 用继承只读约束的 PlanningWorkspace 包装本次执行环境，同时采集读取依赖。包装器允许读取、存在性检查和枚举，拒绝写前读取、写入、命令预检和命令执行；即使某个读取工具误调用写接口，也会被阻止。成功的 Plan 不导出文件产物，包装器的 export 也返回 None，结束时仍关闭底层环境。
 
 全部模型命令都被拒绝，包括 cat、true、测试命令和所谓“只读脚本”。这里限制的是模型工具操作：会话日志、锁、必要的沙箱输入上传及环境清理继续由宿主执行。Agent-env 的搜索仍通过适配器固定的 find 枚举文件，这不开放模型指定 argv 的命令执行能力。包装器约束经 Workspace 的操作，不替代进程或容器隔离，也不授权任意 Python 插件绕开接口直接操作文件。
 
-Plan 沿用普通模型循环、工具结果配对、预算、压缩和取消流程。私有 run.started、权限快照及 Journal 的 started 追加 mode，日志版本保持为 1；加载历史不会自动恢复可执行权限。最终计划作为普通助手回复保存，尚无计划版本表或批准记录。
+Plan 沿用普通模型循环、工具结果配对、预算、压缩和取消流程。私有 run.started、权限快照及 Journal 的 started 追加 mode，日志版本保持为 1；加载历史不会自动恢复可执行权限。最终计划保留为助手回复，并由 PlanService 在环境清理成功后追加计划版本记录；有无法核验的输入时标为 invalidated，不允许确认。
 
 实现入口：[模式契约](../../src/omniassistant/contracts/modes.py)、[只读环境](../../src/omniassistant/services/workspace/read_only.py)、[Plan 验收](../../tests/test_plan_mode.py)。
 
-##### 计划确认与执行切换（后续实现）
+##### 计划确认与执行切换（第四步，已实现）
 
-计划生成后结束本次 Plan Run，不占用等待审批的活动任务。计划保存版本、关联会话和输入版本，状态按“待确认 → 已批准／已拒绝／已失效”转换。用户明确批准指定版本后，宿主创建新的 Execute Run，并重新检查输入版本和权限；计划被修改或输入变化时需要重新确认。自动工具审批不批准 Plan 到 Execute 的切换，计划批准也不等于随后所有工具均免审批。
+计划生成后结束本次 Plan Run，不占用等待确认的活动任务。PlanService 管理计划版本；QueryEngine 提供确认执行入口；SessionWrite 在同一会话写锁内追加计划记录和状态。自动工具审批不触发计划确认，计划确认也不代替工具审批。
 
-计划记录、批准接口及状态持久化尚未实现，落地时需单独定义 Backend 数据迁移。当前只提供独立的 Plan／Execute Run 入口，不将某次 Execute 与已批准计划绑定，也不在 Plan 完成后自动启动执行任务。
+| 数据 | 内容与归属 |
+| --- | --- |
+| PlanRef | plan_id 与正整数 version，必须指定确切版本 |
+| PlanVersion | 正文、生成 Run、所有者、上下文修订号与摘要、指令／运行配置／权限摘要、读取依赖、状态和执行 Run ID |
+| Session.plans | 从 Journal 重建的版本视图，旧版本保留；不是第二个持久仓库 |
+| RunResult.plan / plan_status | 本次生成或确认的版本引用和计划状态；不代表工具已经执行成功 |
+
+同一会话的计划沿用 plan_id，重新生成或修改正文时 version 递增。pending 表示等待确认；用户拒绝后为 rejected；输入、上下文或旧版本失效时为 invalidated。确认成功的一次 Journal 追加同时保存 approved 和 execution_run_id，绑定独立的新 Execute Run。拒绝或已使用的版本不能修改后继续复用，新计划必须有新版本。
+
+确认和执行流程：
+
+1. 可信宿主提交 ConfirmPlanIntent，明确给出 PlanRef。确认只接受当前会话的最新 pending 版本，检查所有者、会话可用性和该版本是否已被执行任务占用。
+2. 在会话单写锁内，检查输入环境标识、上下文版本及摘要、指令、RunConfig 和权限规则摘要。运行配置变化也需要重新生成计划，不静默使用新配置执行旧计划。
+3. 重新读取 Plan 实际访问过的文件并比较完整内容指纹；重新枚举访问过的目录并比较文件名集合；重查记录过的存在性。读不到、枚举被截断、证据超限或没有任何读取证据时，不批准执行。该依赖集合覆盖 Plan 的实际读取，不能声称未读取的整个仓库都被冻结。
+4. 校验通过后，先追加 approved 与新 execution_run_id，再向同一会话追加新 Run 的开始和执行请求。执行请求正文取自持久化的指定版本，不接受调用方另传一段替代计划。普通“继续执行”不能绕过未确认、被拒绝或已失效计划。
+5. ConfirmedPlanWorkspace 在首次写入或模型命令前再检查依赖、指令、配置和权限；确认后文件又发生变化时停止 Run。进入实际修改后，沿用原有工具审批、文件指纹和取消规则，不拿原始快照反复否定本次任务自己的修改。
+
+输入核验受 tool_timeout_s 限制，单文件复核上限为 16 MiB；每类证据最多 4096 项，并保留底层枚举限制。若 Plan 已发生读取错误或前后读到不同内容，生成的版本直接失效。输入环境标识绑定本地根目录，或 Agent-env Manager 与输入根目录，或评测根目录与镜像名；不保存连接密钥。
+
+| 情况 | 行为 |
+| --- | --- |
+| 提交旧版本、未知版本或其他所有者的版本 | 拒绝，不请求模型，不创建执行副作用 |
+| 文件、目录清单、指令、配置、权限或上下文变化 | 持久化 invalidated，返回 plan_stale，要求新计划 |
+| 重复确认、并发确认或旧进程视图 | 已消费版本拒绝复用；会话锁和日志长度校验阻止第二次执行 |
+| 确认后、首次修改前输入变化 | 停止 Run，保留外部修改，不执行依赖旧输入的操作 |
+| 确认已落盘后崩溃，或后续工具失败／拒绝 | 执行 ID 仍占用该版本，禁止自动重试副作用；重试需新计划版本 |
+| 生成计划后手动压缩或重新发起 Plan | 原待确认版本失效，不能按旧上下文执行 |
+
+计划确认校验不能锁住整个文件系统，也不能证明模型的每个动作都符合计划正文。首次修改后的并发变化仍需工具指纹检查和用户审批处理；对结果不明的操作不承诺恰好执行一次。
+
+CLI 在同一交互会话中支持以下命令，也可通过 --resume 恢复后使用：
+
+| 命令 | 作用 |
+| --- | --- |
+| /plan | 查看最新计划及状态；可加 PLAN_ID VERSION 查看历史版本 |
+| /revise-plan PLAN_ID VERSION NEW_TEXT | 修改待确认正文，生成新版本，旧版本失效 |
+| /reject-plan PLAN_ID VERSION | 拒绝指定待确认版本，不调用模型 |
+| /approve-plan PLAN_ID VERSION | 明确确认版本并提交新 Execute Run；即使当前 CLI 以 --mode plan 启动，该次确认任务也独立使用 execute |
+
+例如，先用 `uv run omniassistant --execution local --mode plan "分析项目并提出修改计划"` 生成计划，输出会给出 ID、版本和状态；再用 `uv run omniassistant --execution local --resume last "/plan"` 审阅，最后用同样的 --resume 与 `/approve-plan PLAN_ID VERSION` 确认。确认时保持生成计划时的模型、运行配置和执行环境一致。若会话里有未执行或已失效计划，想改为无关任务，应新建会话；不能把普通问题当作默认确认。
+
+当前持久化范围是 Runtime／CLI 的 Journal，不新增 Backend 表、HTTP 或 MQ 计划接口；Web 模式选择、用户身份接入及确认界面留到第五步。新的 Runtime 能读取旧 Journal，旧代码不认识新增 plan 记录，回退时需保留备份并使用匹配版本。实现及验收见 [PlanService](../../src/omniassistant/plans.py)、[依赖采集与执行前校验](../../src/omniassistant/services/workspace/plan_inputs.py)、[计划确认测试](../../tests/test_plan_confirmation.py)。
 
 ##### 分步交付与验收
 
@@ -573,7 +614,7 @@ Plan 沿用普通模型循环、工具结果配对、预算、压缩和取消流
 | 1. 配置来源和生效时间 | 已实现：合并优先级、字段来源、不可变快照；验证排队任务配置固定、无凭据进入快照、非法配置拒绝和旧任务兼容 |
 | 2. 权限组合 | 已实现：宿主／用户／任务规则合并、拒绝优先、自动审批边界、批准后权限和指纹复查；用户及任务规则的 Web 编辑入口后续提供 |
 | 3. Plan 只读执行 | 已实现：Runtime／CLI 固定模式、只读工具定义、权限和 Workspace 双重拦截、跳过文件导出；本地、沙箱和评测环境验收通过 |
-| 4. 计划确认与执行 | 待实现：指定版本确认后创建新执行任务，失效计划不得执行 |
+| 4. 计划确认与执行 | 已实现：Runtime／CLI 版本持久化、显式确认、新 Run 绑定、失效校验、并发与重复确认保护；Web 交互后续接入 |
 | 5. 宿主交互 | 待实现：CLI 与 Web 展示生效配置、模式及计划确认状态，覆盖取消和重连 |
 
 代码入口：[配置服务](../../src/omniassistant/configuration/service.py)、[Backend 配置快照](../../backend/src/main/java/com/omniassistant/RunConfiguration.java)、[权限与审批服务](../../src/omniassistant/permissions/service.py)、[审批协议](../../src/omniassistant/permissions/protocol.py)。配置回归见 [test_configuration.py](../../tests/test_configuration.py)，权限回归见 [test_permissions.py](../../tests/test_permissions.py)，审批生命周期见 [test_approval_lifecycle.py](../../tests/test_approval_lifecycle.py)，Web 自动审批及到期边界见 [test_service_stack.py](../../tests/test_service_stack.py)。

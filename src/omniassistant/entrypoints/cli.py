@@ -14,8 +14,10 @@ from omniassistant.commands.dispatcher import COMMANDS, CommandAction, dispatch
 from omniassistant.config import Settings
 from omniassistant.configuration import ConfigService
 from omniassistant.contracts.modes import tool_available
+from omniassistant.contracts.plans import PlanRef
 from omniassistant.contracts.requests import TaskIntent
 from omniassistant.contracts.runs import RunResult
+from omniassistant.errors import EventLogError
 from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.permissions.protocol import ApprovalRequest
 from omniassistant.permissions.service import PermissionService
@@ -97,6 +99,17 @@ def show_result(result: RunResult, as_json: bool):
         print(f"Log: {result.log_path}", file=sys.stderr)
         if result.export_path:
             print(f"Export: {result.export_path}", file=sys.stderr)
+        if result.plan:
+            print(
+                f"Plan: {result.plan.plan_id} v{result.plan.version} [{result.plan_status}]",
+                file=sys.stderr,
+            )
+            if result.plan_status == "pending":
+                print(
+                    f"Review with /plan; confirm with /approve-plan "
+                    f"{result.plan.plan_id} {result.plan.version}",
+                    file=sys.stderr,
+                )
 
 
 async def run_cli(arguments: argparse.Namespace) -> int:
@@ -212,7 +225,32 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                             )
                             print(json.dumps(value), file=sys.stderr)
                         case "help":
-                            print(", ".join([*COMMANDS, "/compact"]), file=sys.stderr)
+                            print(
+                                ", ".join([*COMMANDS, "/compact", "/approve-plan"]), file=sys.stderr
+                            )
+                        case "plan" | "revise-plan" | "reject-plan":
+                            values = intent.argument.split(maxsplit=2)
+                            ref = None
+                            if values:
+                                if len(values) < 2:
+                                    raise ValueError("Specify PLAN_ID VERSION.")
+                                ref = PlanRef(values[0], int(values[1]))
+                            if intent.name == "plan":
+                                if len(values) > 2:
+                                    raise ValueError("Use /plan [PLAN_ID VERSION].")
+                                plan = runtime.get_plan(session, ref)
+                            elif intent.name == "revise-plan":
+                                if len(values) != 3:
+                                    raise ValueError("Use /revise-plan PLAN_ID VERSION NEW_TEXT.")
+                                plan = runtime.revise_plan(session, ref, values[2])
+                            else:
+                                if len(values) != 2:
+                                    raise ValueError("Use /reject-plan PLAN_ID VERSION.")
+                                plan = runtime.reject_plan(session, ref)
+                            print(
+                                json.dumps(asdict(plan), ensure_ascii=False, indent=2),
+                                file=sys.stderr,
+                            )
                         case "config":
                             print(json.dumps(resolved.snapshot()), file=sys.stderr)
                         case "permissions":
@@ -231,7 +269,7 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                 if isinstance(intent, TaskIntent):
                     intent = replace(intent, mode=arguments.mode)
                 result = await execute(runtime, session, intent)
-            except (ValueError, OSError) as error:
+            except (ValueError, OSError, EventLogError) as error:
                 if arguments.task:
                     raise
                 print(str(error), file=sys.stderr)
@@ -292,6 +330,6 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(run_cli(arguments))
     except KeyboardInterrupt:
         return 130
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, EventLogError) as error:
         print(f"Configuration error: {error}", file=sys.stderr)
         return 1

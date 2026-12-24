@@ -11,7 +11,8 @@ from omniassistant.context.instructions import load_instructions
 from omniassistant.contracts.messages import ModelProvider, Usage
 from omniassistant.contracts.modes import RunMode, tool_available
 from omniassistant.contracts.permissions import PermissionRule
-from omniassistant.contracts.requests import CompactIntent, TaskIntent
+from omniassistant.contracts.plans import PlanRef
+from omniassistant.contracts.requests import CompactIntent, ConfirmPlanIntent, TaskIntent
 from omniassistant.contracts.runs import ResolvedConfig, RunConfig, RunResult
 from omniassistant.contracts.workspace import ExecutionWorkspace
 from omniassistant.errors import (
@@ -24,10 +25,11 @@ from omniassistant.errors import (
 from omniassistant.events import EventSink, RunEvents
 from omniassistant.permissions.protocol import ApprovalHandler
 from omniassistant.permissions.service import PermissionService
+from omniassistant.plans import PlanError, PlanService
 from omniassistant.runtime.query_loop import query_loop
 from omniassistant.runtime.run_context import RunContext
 from omniassistant.services.api.model_gateway import ModelGateway
-from omniassistant.services.workspace.read_only import ReadOnlyWorkspace
+from omniassistant.services.workspace.plan_inputs import ConfirmedPlanWorkspace, PlanningWorkspace
 from omniassistant.sessions.service import SessionRepository, SessionWrite
 from omniassistant.sessions.transcript import Session
 from omniassistant.state.store import StateStore
@@ -110,6 +112,49 @@ class QueryEngine:
             session, "", intent.config, intent.run_id, intent.focus, intent.configuration
         )
 
+    async def confirm_plan(self, session: Session, intent: ConfirmPlanIntent) -> RunResult:
+        return await self._execute(
+            session,
+            "",
+            intent.config,
+            intent.run_id,
+            None,
+            intent.configuration,
+            intent.permission_rules,
+            confirmation=intent.plan,
+        )
+
+    def get_plan(self, session, ref=None):
+        plan = session.plans.get((ref.plan_id, ref.version)) if ref else PlanService.latest(session)
+        if plan is None or plan.owner_id != session.user_id:
+            raise PlanError("plan_not_found", "No such plan in this session.")
+        return plan
+
+    def revise_plan(self, session, ref, text):
+        return self._review_plan(
+            session, lambda journal: PlanService.revise(session, journal, ref, text)
+        )
+
+    def reject_plan(self, session, ref):
+        return self._review_plan(session, lambda journal: PlanService.reject(session, journal, ref))
+
+    def _review_plan(self, session, action):
+        if self._active or session.interrupted or not session.usable:
+            raise PlanError(
+                "plan_session_unavailable", "Resume a usable, idle session to review a plan."
+            )
+        store = self.repository_factory(
+            self.session_directory or session.workspace / ".omniassistant/sessions"
+        )
+        journal = SessionWrite(store, session)
+        try:
+            return action(journal)
+        except EventLogError:
+            session.usable = False
+            raise
+        finally:
+            journal.close()
+
     async def _execute(
         self,
         session: Session,
@@ -120,6 +165,7 @@ class QueryEngine:
         configuration: ResolvedConfig | None,
         permission_rules: tuple[PermissionRule, ...] = (),
         mode: RunMode = "execute",
+        confirmation: PlanRef | None = None,
     ) -> RunResult:
         configuration = configuration or ResolvedConfig.supplied(config)
         if configuration.values != config:
@@ -128,7 +174,7 @@ class QueryEngine:
             raise ValueError("This runtime already has an active run.")
         if not session.usable:
             raise ValueError("Session has an unknown tool outcome; start a new session.")
-        if compact_focus is None and not task.strip():
+        if compact_focus is None and confirmation is None and not task.strip():
             raise ValueError("Task must not be empty.")
         if session.model is not None and session.model != config.model:
             raise ValueError("Start a new session to change the model.")
@@ -136,6 +182,10 @@ class QueryEngine:
         if not capabilities.native_tool_calling:
             raise ValueError(f"Unsupported tool-calling model: {config.model}")
         run_id = uuid4().hex if run_id is None else run_id
+        if confirmation is not None and any(
+            run_id in (p.source_run_id, p.execution_run_id) for p in session.plans.values()
+        ):
+            raise PlanError("plan_run_id_conflict", "Plan execution requires a new Run ID.")
         if (
             not run_id
             or len(run_id) > 64
@@ -160,15 +210,69 @@ class QueryEngine:
         context = None
         execution = None
         export_path = None
+        run_started = False
+        plan_inputs = None
+        plan = None
         task_handle = asyncio.current_task()
         assert task_handle is not None
         self._active = (run_id, task_handle)
         try:
             sink = self.sink_factory(path)
             events = RunEvents(sink, session.session_id, run_id, self._observe)
+            journal = SessionWrite(store, session)
             execution = self.execution_factory(session, events)
+            if confirmation is not None:
+                instructions = load_instructions(
+                    session.workspace, self.include_global_instructions
+                )
+                plan = await PlanService.claim(
+                    session,
+                    journal,
+                    confirmation,
+                    run_id,
+                    execution,
+                    instructions,
+                    config,
+                    self.permissions.snapshot(permission_rules),
+                )
+                session.instructions = instructions
+                task = (
+                    f"Execute confirmed plan {plan.plan_id} version {plan.version}.\n"
+                    f"Tool permissions and approvals still apply.\n\n{plan.text}"
+                )
+                input_workspace = execution
+
+                async def verify_before_mutation():
+                    try:
+                        await PlanService.check(
+                            session,
+                            journal,
+                            plan,
+                            input_workspace,
+                            load_instructions(session.workspace, self.include_global_instructions),
+                            config,
+                            self.permissions.snapshot(permission_rules),
+                            executing=True,
+                        )
+                    except PlanError as error:
+                        raise ExecutionError(error.code, str(error)) from error
+
+                execution = ConfirmedPlanWorkspace(execution, verify_before_mutation)
+            elif mode == "execute" and compact_focus is None:
+                pending = PlanService.latest(session)
+                if pending and (
+                    pending.execution_run_id is None or pending.status == "invalidated"
+                ):
+                    raise PlanError(
+                        "plan_confirmation_required",
+                        "This session has a plan. Confirm its exact version, "
+                        "generate a new plan, or start a new session.",
+                    )
             if mode == "plan":
-                execution = ReadOnlyWorkspace(execution)
+                execution = PlanningWorkspace(execution)
+                session.instructions = load_instructions(
+                    session.workspace, self.include_global_instructions
+                )
             events.emit(
                 "run.started",
                 {
@@ -179,6 +283,7 @@ class QueryEngine:
                     "configuration": configuration.snapshot(),
                     "permissions": self.permissions.snapshot(permission_rules, mode=mode),
                     "mode": mode,
+                    "confirmed_plan": asdict(confirmation) if confirmation else None,
                     "environment": execution.label,
                 },
             )
@@ -197,7 +302,6 @@ class QueryEngine:
             tools = tuple(
                 tool for tool in self.registry.schemas() if tool_available(mode, tool.name)
             )
-            journal = SessionWrite(store, session)
             history = journal.start(
                 run_id,
                 config.model,
@@ -205,6 +309,7 @@ class QueryEngine:
                 configuration=configuration.snapshot(),
                 mode=mode,
             )
+            run_started = True
             record = journal.record
 
             async def complete(request):
@@ -260,6 +365,10 @@ class QueryEngine:
                         "sandbox_export", f"Could not export workspace files: {error}"
                     ) from error
                 export_path = str(exported) if exported else None
+            if mode == "plan" and status == "completed":
+                plan_inputs = await execution.checkpoint(config.tool_timeout_s)
+        except PlanError as error:
+            status, reason, error_message = "failed", error.code, str(error)
         except asyncio.CancelledError:
             status, reason = "cancelled", "user_cancelled"
         except ContextLimitError as error:
@@ -314,8 +423,31 @@ class QueryEngine:
                 )
             if events is not None:
                 try:
+                    if status == "completed" and mode == "plan" and session.usable:
+                        plan = PlanService.propose(
+                            session,
+                            journal,
+                            run_id,
+                            state.final_text,
+                            plan_inputs,
+                            session.instructions or "",
+                            config,
+                            self.permissions.snapshot(permission_rules),
+                        )
+                        events.emit(
+                            "plan.proposed",
+                            {
+                                "plan_id": plan.plan_id,
+                                "version": plan.version,
+                                "status": plan.status,
+                                "reason": plan.reason,
+                            },
+                        )
+                    if plan is not None:
+                        current = session.plans[(plan.plan_id, plan.version)]
+                        result = replace(result, plan=current.ref, plan_status=current.status)
                     events.emit("run.finished", asdict(result))
-                    if session.usable and journal is not None:
+                    if session.usable and journal is not None and run_started:
                         journal.finish(run_id)
                 except Exception:
                     session.usable = False

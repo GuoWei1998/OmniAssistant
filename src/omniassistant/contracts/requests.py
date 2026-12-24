@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from omniassistant.contracts.modes import RunMode, validate_mode
 from omniassistant.contracts.permissions import PermissionRule, validate_rules
+from omniassistant.contracts.plans import PlanRef
 from omniassistant.contracts.runs import ResolvedConfig, RunConfig
 
 
@@ -27,3 +28,17 @@ class CompactIntent:
     config: RunConfig
     run_id: str | None = None
     configuration: ResolvedConfig | None = None
+
+
+@dataclass(frozen=True)
+class ConfirmPlanIntent:
+    plan: PlanRef
+    config: RunConfig
+    run_id: str | None = None
+    configuration: ResolvedConfig | None = None
+    permission_rules: tuple[PermissionRule, ...] = ()
+
+    def __post_init__(self):
+        if not isinstance(self.plan, PlanRef):
+            raise ValueError("Expected a specific plan version.")
+        validate_rules(self.permission_rules)

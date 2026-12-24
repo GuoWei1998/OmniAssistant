@@ -20,6 +20,7 @@ class LocalWorkspace:
 
     def __init__(self, root: Path):
         self.root = root.resolve(strict=True)
+        self.input_identity = f"local:{self.root}"
         if not self.root.is_dir():
             raise ValueError("Workspace must be a directory.")
         self.runner = ProcessRunner()
