@@ -9,6 +9,7 @@ from uuid import uuid4
 from omniassistant.context import ContextManager
 from omniassistant.context.instructions import load_instructions
 from omniassistant.contracts.messages import ModelProvider, Usage
+from omniassistant.contracts.permissions import PermissionRule
 from omniassistant.contracts.requests import CompactIntent, TaskIntent
 from omniassistant.contracts.runs import ResolvedConfig, RunConfig, RunResult
 from omniassistant.contracts.workspace import ExecutionWorkspace
@@ -21,6 +22,7 @@ from omniassistant.errors import (
 )
 from omniassistant.events import EventSink, RunEvents
 from omniassistant.permissions.protocol import ApprovalHandler
+from omniassistant.permissions.service import PermissionService
 from omniassistant.runtime.query_loop import query_loop
 from omniassistant.runtime.run_context import RunContext
 from omniassistant.services.api.model_gateway import ModelGateway
@@ -46,6 +48,7 @@ class QueryEngine:
         observer: Callable[[dict], None] | None = None,
         sink_factory: Callable[[Path], EventSink],
         execution_factory: Callable[[Session, RunEvents], ExecutionWorkspace],
+        permissions: PermissionService | None = None,
     ):
         self.include_global_instructions = include_global_instructions
         self.run_directory = run_directory
@@ -56,6 +59,7 @@ class QueryEngine:
         self.registry = registry
         self.registry.freeze()
         self.approval = approval
+        self.permissions = permissions if permissions is not None else PermissionService()
         self.observer = observer
         self.sink_factory = sink_factory
         self.execution_factory = execution_factory
@@ -86,7 +90,13 @@ class QueryEngine:
 
     async def submit(self, session: Session, intent: TaskIntent) -> RunResult:
         return await self._execute(
-            session, intent.task, intent.config, intent.run_id, None, intent.configuration
+            session,
+            intent.task,
+            intent.config,
+            intent.run_id,
+            None,
+            intent.configuration,
+            intent.permission_rules,
         )
 
     async def compact(self, session: Session, intent: CompactIntent) -> RunResult:
@@ -102,6 +112,7 @@ class QueryEngine:
         run_id: str | None,
         compact_focus: str | None,
         configuration: ResolvedConfig | None,
+        permission_rules: tuple[PermissionRule, ...] = (),
     ) -> RunResult:
         configuration = configuration or ResolvedConfig.supplied(config)
         if configuration.values != config:
@@ -157,10 +168,19 @@ class QueryEngine:
                     "user_id": session.user_id,
                     "config": asdict(config),
                     "configuration": configuration.snapshot(),
+                    "permissions": self.permissions.snapshot(permission_rules),
                     "environment": execution.label,
                 },
             )
-            executor = ToolScheduler(ToolExecutor(self.registry, self.approval, events))
+            executor = ToolScheduler(
+                ToolExecutor(
+                    self.registry,
+                    self.approval,
+                    events,
+                    permissions=self.permissions,
+                    task_rules=permission_rules,
+                )
+            )
             context = self.context(session, config, execution.label)
             tools = self.registry.schemas()
             journal = SessionWrite(store, session)

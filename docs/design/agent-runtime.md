@@ -183,7 +183,7 @@ Agent env 在首次需要文件或已批准命令时创建沙箱，同一任务�
 
 ### 4.2 写入审批与工具结算
 
-工具执行顺序为：校验参数、预检操作、检查权限、必要时调用审批、重新预检、执行、限制结果长度、记录结果。当前工具为读取文件、搜索代码、写入文件和执行命令。
+工具执行顺序为：校验参数、权限初判、预检操作、权限复判、必要时调用审批、权限与预检复查、执行入口复查、执行、限制结果长度、记录结果。明确拒绝在预检前返回，避免为了展示被禁止的操作而创建沙箱或上传文件。当前工具为读取文件、搜索代码、写入文件和执行命令。
 
 预检用于生成可审批的操作内容。写文件以完整文件指纹检查既有内容；审批等待期间文件变化，重新预检发现差异后返回冲突，避免按照旧预览覆盖新内容。命令接受参数列表，默认不通过 shell 解释。
 
@@ -287,6 +287,8 @@ Agent env 在首次需要文件或已批准命令时创建沙箱，同一任务�
 | --- | --- |
 | 模型返回多个工具调用 | 串行执行，调用与结果完整配对后写入历史 |
 | 审批期间文件被修改 | 返回文件冲突，不按旧审批内容覆盖 |
+| 明确拒绝与自动审批同时存在 | 不请求审批，不预检或执行被禁止的工具 |
+| 等待批准期间策略发生变化 | 拒绝或使旧批准失效，不执行该操作 |
 | 模型输出截断但包含工具调用 | 整批工具均不执行，结果为输出限制 |
 | 历史达到压缩阈值 | 先清理再按需摘要，保留调用组边界，日志可重放出相同有效历史 |
 | 用户取消时仍有待执行工具 | 补齐取消结果，完成环境清理后返回 |
@@ -464,7 +466,7 @@ flowchart TD
     Recheck --> Execute[工具执行 → ExecutionWorkspace]
 ```
 
-上图包含目标规则。当前 PermissionService 主要根据工具是否要求审批返回 allow 或 ask；ApprovalService 记录请求和决定，仅明确批准才继续。ToolExecutor 已做审批后预检及指纹比较，完整多层权限合并和批准后权限复查仍待实现。Web 审批的授权、状态和持久化归后端，Runtime 不保存第二套权威决定。
+上图包含目标规则，其中 Plan 模式仍待实现。PermissionService 已合并工具基础要求及宿主、用户、任务规则；ApprovalService 只为 ask 记录请求、等待宿主决定，仅返回明确的 true 才视为批准。ToolExecutor 在预检前、审批前后和执行入口检查权限，并在批准后重新预检、比较指纹。Web 审批的授权、状态和持久化归后端，Runtime 不保存第二套权威决定。
 
 ##### 配置来源与生效时间（第一步，已实现）
 
@@ -491,11 +493,35 @@ ConfigService 输出 ResolvedConfig，包含不可变 RunConfig 和每个字段�
 
 例如，任务 A 提交时上下文限额为 200000，随后管理员改为 300000：A 即使仍在排队也使用 200000，新任务 B 使用 300000。修改 Backend 的步数环境变量要重启服务后才影响新提交的任务。
 
-##### 权限规则组合（后续实现）
+##### 权限规则组合（第二步，已实现）
 
-权限判定输入包括操作、目标资源、任务模式，以及宿主、用户、任务和工具规则。采用 deny 优先于 ask、ask 优先于 allow 的组合方式：任一明确拒绝都停止操作；无拒绝但需要确认时进入审批；其余才直接允许。任务或用户偏好只能在宿主许可范围内收紧或选择策略，不能覆盖宿主禁止项。
+PermissionService 只返回 allow、ask 或 deny，以及策略修订号和判定来源，不调用界面、不记录用户批准。ApprovalService 只处理 ask：CLI 由终端询问，Web 由后端处理人工或自动审批，评测使用自身审批回调。工具执行器根据两者的结果决定是否继续。
 
-自动审批只处理 ask，不改变 deny。批准仅覆盖本次操作及其预检内容；执行前重新检查权限和文件指纹。参数变化、策略撤销或文件变化后，旧批准不能继续使用。Hooks、Skills 和子 Agent 也受同一规则约束。
+| 规则来源 | 接入方式 | 作用范围 |
+| --- | --- | --- |
+| 工具 | requires_approval 基础要求 | 写入和命令始终至少为 ask；读取和搜索默认为 allow |
+| 宿主 | PermissionService 的 host_rules；三个入口从 OMNIASSISTANT_PERMISSION_RULES 装配 | 当前运行时；Web 配置放在 Worker 环境中 |
+| 用户 | 可信宿主注入 user_rules | 当前运行时；尚无 Web 用户规则编辑或持久化接口 |
+| 任务 | TaskIntent.permission_rules，使用不可变元组 | 仅本次 Run，不带入下一次提问；尚无对应 Web 请求字段 |
+
+规则字段为 tool、decision、environment。tool 支持完整工具名或单独的星号，environment 支持 local、sandbox、evaluation 或星号；省略 environment 表示全部环境。只匹配工具与环境，不按路径或命令文本推断授权，不提供文件级 ACL。Workspace 原有路径和隔离限制继续生效；若要禁止 Agent 修改文件，必须同时考虑写入工具和命令工具。
+
+组合规则为 deny 优先于 ask、ask 优先于 allow，按全部匹配项计算，与列表顺序无关。任一明确拒绝都停止操作；没有拒绝但任一来源要求确认时进入审批；其余才直接允许。allow 不会取消其他来源的拒绝、询问或工具基础审批要求。自动审批也只处理 ask，无法放行 deny。
+
+例如，在 .env 或进程环境中将 OMNIASSISTANT_PERMISSION_RULES 配置为 JSON 数组：`[{"tool":"execute_command","decision":"deny","environment":"sandbox"}]`。重启 Worker 后，沙箱命令会直接得到 policy_denied；即使用户已打开自动审批，也不会生成这次工具审批。CLI 的 /permissions 可查看装配后的规则。规则内容独立于 RunConfig，不允许通过普通任务配置、AGENTS.md 或模型回复覆盖。
+
+##### 审批有效性、变更与失败
+
+审批只覆盖一次工具调用的原始参数、预检内容及策略修订号。交给审批回调的参数是深拷贝，回调修改它不会改变实际执行参数。批准后需要重新检查：
+
+- 当前为 deny：返回 denied / policy_denied，不执行工具。
+- 策略修订号变化，或原本 allow 的操作在执行前变成 ask：返回 denied / approval_stale。需要重新发起工具调用并取得新决定，不在执行器内部循环弹出审批。
+- 预检内容或文件指纹变化：返回 file_conflict，不按旧预览覆盖文件。
+- 回调拒绝、返回非布尔 true 或未能正常完成：不能进入工具执行。取消和异常沿用任务收尾流程。
+
+宿主可通过 PermissionService.replace_rules 替换宿主或用户规则。变更后修订号递增，已经在等待的批准失效；任务规则在提交后不变。内置入口仍在启动时加载环境配置，没有远程热更新接口。检查落实到工具执行入口，不保证中止或回滚已经开始的命令，也不承诺跨进程原子撤权。
+
+每次 Run 开始时将权限规则和修订号写入私有 Trace 的 permissions；各检查点追加 permission.evaluated，记录工具、阶段、决定、来源及修订号。拒绝原因通过现有 tool.finished 进入 Web 公开事件，不公开完整策略。恢复历史不会恢复旧授权，新任务按当前宿主策略判定。本步不新增数据库表，不改变 Web 审批接口。
 
 ##### Plan 模式与执行切换（后续实现）
 
@@ -512,12 +538,12 @@ Plan 模式让 Agent 先读取和分析，再输出用户可审阅的实施计�
 | 步骤 | 交付与验收 |
 | --- | --- |
 | 1. 配置来源和生效时间 | 已实现：合并优先级、字段来源、不可变快照；验证排队任务配置固定、无凭据进入快照、非法配置拒绝和旧任务兼容 |
-| 2. 权限组合 | 待实现：明确拒绝优先，自动审批不能越过拒绝，批准后复查 |
+| 2. 权限组合 | 已实现：宿主／用户／任务规则合并、拒绝优先、自动审批边界、批准后权限和指纹复查；用户及任务规则的 Web 编辑入口后续提供 |
 | 3. Plan 只读执行 | 待实现：允许读取与搜索，所有写入和命令均被执行层阻止 |
 | 4. 计划确认与执行 | 待实现：指定版本确认后创建新执行任务，失效计划不得执行 |
 | 5. 宿主交互 | 待实现：CLI 与 Web 展示生效配置、模式及计划确认状态，覆盖取消和重连 |
 
-代码入口：[配置服务](../../src/omniassistant/configuration/service.py)、[Backend 配置快照](../../backend/src/main/java/com/omniassistant/RunConfiguration.java)、[权限与审批服务](../../src/omniassistant/permissions/service.py)、[审批协议](../../src/omniassistant/permissions/protocol.py)。配置回归见 [test_configuration.py](../../tests/test_configuration.py)。
+代码入口：[配置服务](../../src/omniassistant/configuration/service.py)、[Backend 配置快照](../../backend/src/main/java/com/omniassistant/RunConfiguration.java)、[权限与审批服务](../../src/omniassistant/permissions/service.py)、[审批协议](../../src/omniassistant/permissions/protocol.py)。配置回归见 [test_configuration.py](../../tests/test_configuration.py)，权限回归见 [test_permissions.py](../../tests/test_permissions.py)，Web 自动审批边界见 [test_service_stack.py](../../tests/test_service_stack.py)。
 
 #### 8.3.6 会话提交与恢复：SessionService / Transcript
 

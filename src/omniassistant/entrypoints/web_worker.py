@@ -31,6 +31,7 @@ from omniassistant.infrastructure.transport.worker_protocol import (
     uuid_key,
     verify_snapshot,
 )
+from omniassistant.permissions.service import PermissionService
 from omniassistant.services.api.deepseek import DeepSeekProvider
 from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, transfer_paths
 from omniassistant.sessions.transcript import Session
@@ -169,6 +170,7 @@ class Job:
             session_directory=sessions,
             run_directory=self.directory.parent,
             execution_factory=workspace,
+            permissions=PermissionService(host_rules=settings.permission_rules),
         )
         try:
             await self.check()

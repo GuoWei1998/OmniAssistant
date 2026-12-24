@@ -25,6 +25,7 @@ def clean_environment(monkeypatch):
         "OMNIASSISTANT_BASE_URL",
         "OMNIASSISTANT_AGENT_ENV_URL",
         "OMNIASSISTANT_AGENT_ENV_TOKEN",
+        "OMNIASSISTANT_PERMISSION_RULES",
     ]:
         monkeypatch.delenv(key, raising=False)
 

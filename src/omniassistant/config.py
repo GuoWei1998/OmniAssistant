@@ -1,9 +1,12 @@
 """Connection settings and explicitly sourced runtime options at the host boundary."""
 
+import json
 import os
 from dataclasses import dataclass, field
 
 from dotenv import dotenv_values
+
+from omniassistant.contracts.permissions import PermissionRule
 
 # Field -> (environment variable, conversion); connection secrets never enter RunConfig.
 RUNTIME_ENV = {
@@ -39,6 +42,7 @@ class Settings:
     auto_compact: bool = True
     run_overrides: tuple[tuple[str, object], ...] = field(default=(), repr=False)
     sources: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    permission_rules: tuple[PermissionRule, ...] = ()
 
     def context_options(self) -> dict:
         return {
@@ -84,6 +88,13 @@ class Settings:
             configured[name] = converted
             sources[name] = "environment" if key in environment else "dotenv"
         primary = set(cls.__dataclass_fields__) - {"run_overrides", "sources"}
+        try:
+            rules = json.loads(value("OMNIASSISTANT_PERMISSION_RULES") or "[]")
+            if not isinstance(rules, list):
+                raise ValueError()
+            permission_rules = tuple(PermissionRule(**rule) for rule in rules)
+        except (ValueError, TypeError) as error:
+            raise ValueError("Invalid OMNIASSISTANT_PERMISSION_RULES configuration.") from error
         settings = cls(
             api_key=value("OMNIASSISTANT_API_KEY") or value("DEEPSEEK_API_KEY"),
             base_url=value("OMNIASSISTANT_BASE_URL", "https://api.deepseek.com"),
@@ -94,6 +105,7 @@ class Settings:
                 (key, val) for key, val in configured.items() if key not in primary
             ),
             sources=tuple(sources.items()),
+            permission_rules=permission_rules,
         )
         # Validate all execution fields even when the caller only asks to describe settings.
         from omniassistant.configuration import ConfigService

@@ -13,6 +13,7 @@ from omniassistant.config import Settings
 from omniassistant.configuration import ConfigService
 from omniassistant.contracts.requests import TaskIntent
 from omniassistant.infrastructure.trace.jsonl import JsonlEventSink
+from omniassistant.permissions.service import PermissionService
 from omniassistant.services.api.deepseek import DeepSeekProvider
 from omniassistant.services.workspace.evaluation import EvaluationWorkspace
 from omniassistant.sessions.transcript import Session
@@ -44,6 +45,9 @@ async def main():
                     "model": config.model,
                     "thinking": config.thinking,
                     "configuration": resolved.snapshot(),
+                    "permissions": PermissionService(
+                        host_rules=settings.permission_rules
+                    ).snapshot(),
                     **settings.context_options(),
                     "context_window": config.context_window,
                     "image": os.environ.get("OMNI_EVAL_IMAGE", "python:3.12"),
@@ -63,6 +67,7 @@ async def main():
             provider,
             coding_tools(),
             BenchmarkApproval(),
+            permissions=PermissionService(host_rules=settings.permission_rules),
             include_global_instructions=False,
             execution_factory=lambda session, events: EvaluationWorkspace(
                 session.workspace, os.environ.get("OMNI_EVAL_IMAGE", "python:3.12")

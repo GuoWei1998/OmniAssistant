@@ -3,11 +3,13 @@
 import asyncio
 import json
 import time
+from copy import deepcopy
 from dataclasses import asdict, replace
 
 from jsonschema import Draft202012Validator, ValidationError
 
 from omniassistant.contracts.messages import ToolCall
+from omniassistant.contracts.permissions import PermissionRule, validate_rules
 from omniassistant.errors import EventLogError, ExecutionError, ToolError
 from omniassistant.events import RunEvents
 from omniassistant.permissions.protocol import ApprovalHandler, ApprovalRequest
@@ -49,14 +51,44 @@ def bound_result(result: ToolResult, max_bytes: int) -> ToolResult:
 
 
 class ToolExecutor:
-    def __init__(self, registry: ToolRegistry, approval: ApprovalHandler, events: RunEvents):
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        approval: ApprovalHandler,
+        events: RunEvents,
+        *,
+        permissions: PermissionService | None = None,
+        task_rules: tuple[PermissionRule, ...] = (),
+    ):
+        validate_rules(task_rules)
         self.registry = registry
-        self.policy = PermissionService()
+        self.policy = permissions if permissions is not None else PermissionService()
+        self.task_rules = task_rules
         self.approval = ApprovalService(approval, events)
         self.events = events
 
     def settle(self, result: ToolResult, context: ToolContext):
         self.events.emit("tool.finished", asdict(result), context.step_id)
+
+    def permission(self, call, tool, context, stage):
+        verdict = self.policy.evaluate(
+            call.name, context.environment, tool.requires_approval, self.task_rules
+        )
+        self.events.emit(
+            "permission.evaluated",
+            {"call_id": call.call_id, "tool": call.name, "stage": stage, **asdict(verdict)},
+            context.step_id,
+        )
+        return verdict
+
+    @staticmethod
+    def denied(call, code="policy_denied"):
+        message = (
+            "Denied by policy."
+            if code == "policy_denied"
+            else "Approval is no longer valid; retry for a new decision."
+        )
+        return ToolResult(call.call_id, "denied", {"message": message}, code)
 
     async def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
         self.events.emit("tool.called", asdict(call), context.step_id)
@@ -72,40 +104,64 @@ class ToolExecutor:
                 raise ToolError(
                     "invalid_arguments", "Arguments do not match the tool schema."
                 ) from error
+            # Deny before preflight: a remote write preview may create/upload a sandbox.
+            if self.permission(call, tool, context, "before_prepare").decision == "deny":
+                return self.denied(call)
             async with asyncio.timeout(context.timeout_s):
                 prepared = await tool.prepare(arguments, context)
-            decision = self.policy.evaluate(tool.requires_approval)
-            if decision == "deny":
-                return ToolResult(
-                    call.call_id, "denied", {"message": "Denied by policy."}, "policy_denied"
-                )
-            if decision == "ask":
+            reviewed = self.permission(call, tool, context, "before_approval")
+            if reviewed.decision == "deny":
+                return self.denied(call)
+            approved_revision = None
+            if reviewed.decision == "ask":
                 request = ApprovalRequest(
                     call.call_id,
                     call.name,
-                    arguments,
+                    deepcopy(arguments),
                     context.environment,
                     prepared.preview,
                     context.step_id,
+                    reviewed.revision,
                 )
                 if not await self.approval.approve(request):
                     return ToolResult(
                         call.call_id, "denied", {"message": "Approval denied."}, "approval_denied"
                     )
+                approved_revision = reviewed.revision
+                after = self.permission(call, tool, context, "after_approval")
+                if after.decision == "deny":
+                    return self.denied(call)
+                if after.revision != approved_revision:
+                    return self.denied(call, "approval_stale")
                 async with asyncio.timeout(context.timeout_s):
                     current = await tool.prepare(arguments, context)
                 if current != prepared:
                     raise ToolError("file_conflict", "Operation changed while awaiting approval.")
             await asyncio.sleep(0)
+            verdict = self.permission(call, tool, context, "before_execute")
+            if verdict.decision == "deny":
+                return self.denied(call)
+            if (approved_revision is not None and verdict.revision != approved_revision) or (
+                verdict.decision == "ask" and approved_revision is None
+            ):
+                return self.denied(call, "approval_stale")
             self.events.emit(
                 "tool.started",
                 {
                     "call_id": call.call_id,
-                    "arguments": arguments,
+                    "arguments": deepcopy(arguments),
                     "environment": context.environment,
                 },
                 context.step_id,
             )
+            # Presentation callbacks may revoke policy synchronously during event emission.
+            current = self.policy.evaluate(
+                call.name, context.environment, tool.requires_approval, self.task_rules
+            )
+            if current.decision == "deny":
+                return self.denied(call)
+            if current != verdict:
+                return self.denied(call, "approval_stale")
             async with asyncio.timeout(context.timeout_s):
                 try:
                     output = await tool.execute(arguments, context)

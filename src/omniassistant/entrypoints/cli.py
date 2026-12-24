@@ -16,6 +16,7 @@ from omniassistant.configuration import ConfigService
 from omniassistant.contracts.runs import RunResult
 from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.permissions.protocol import ApprovalRequest
+from omniassistant.permissions.service import PermissionService
 from omniassistant.services.api.deepseek import DeepSeekProvider
 from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, http_base, transfer_paths
 from omniassistant.services.workspace.local import LocalWorkspace
@@ -162,6 +163,7 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         TerminalApproval(),
         observer=show_progress,
         execution_factory=execution_factory,
+        permissions=PermissionService(host_rules=settings.permission_rules),
     )
     try:
         runtime.context(session, config, mode)
@@ -200,7 +202,11 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                         case "config":
                             print(json.dumps(resolved.snapshot()), file=sys.stderr)
                         case "permissions":
-                            print("File writes and commands require approval.", file=sys.stderr)
+                            print(json.dumps(runtime.permissions.snapshot()), file=sys.stderr)
+                            print(
+                                "File writes and commands require approval; explicit deny wins.",
+                                file=sys.stderr,
+                            )
                     if arguments.task:
                         return exit_code
                     continue

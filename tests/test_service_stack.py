@@ -68,7 +68,9 @@ def test_web_task_approval_export_and_replay(tmp_path):
                         },
                     )
                     return
-                if msgs[-1].get("content") == "Reply hello":
+                if msgs[-1].get("content") == "Reply hello" or (
+                    msgs[turn].get("content") == "Try blocked command" and calls
+                ):
                     self.respond(
                         200,
                         {
@@ -85,7 +87,7 @@ def test_web_task_approval_export_and_replay(tmp_path):
                         },
                     )
                     return
-                if msgs[-1].get("content") == "Revise by command":
+                if msgs[-1].get("content") in ("Revise by command", "Try blocked command"):
                     self.respond(
                         200,
                         {
@@ -193,6 +195,7 @@ def test_web_task_approval_export_and_replay(tmp_path):
         "OMNIASSISTANT_BASE_URL": endpoint,
         "OMNIASSISTANT_API_KEY": "fixture",
         "OMNIASSISTANT_AGENT_ENV_URL": endpoint,
+        "OMNIASSISTANT_PERMISSION_RULES": "[]",
         "JOURNAL_DIR": str(tmp_path / "private"),
         "APPROVAL_TIMEOUT_SECONDS": "12",
     }
@@ -442,6 +445,39 @@ def test_web_task_approval_export_and_replay(tmp_path):
             wait_for(lambda d: d["status"] == "waiting_approval")
             c.post(path + "/cancel", headers=a).raise_for_status()
             wait_for(lambda d: d["status"] == "cancelled")
+
+            # The real Web automatic-approval path must never receive a policy-denied call.
+            proc.terminate()
+            proc.wait(timeout=10)
+            env["OMNIASSISTANT_PERMISSION_RULES"] = json.dumps(
+                [{"tool": "execute_command", "decision": "deny", "environment": "sandbox"}]
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "omniassistant.entrypoints.web_worker"],
+                env=env,
+                stdout=log,
+                stderr=log,
+            )
+            c.put(setting, headers=a, json={"enabled": True}).raise_for_status()
+            fresh = post("/sessions", {"workspace_id": w})["id"]
+            blocked = c.post(
+                f"/sessions/{fresh}/runs",
+                headers={**a, "Idempotency-Key": uuid4().hex},
+                json={"task": "Try blocked command"},
+            )
+            blocked.raise_for_status()
+            path = "/runs/" + blocked.json()["data"]["run_id"]
+            detail = wait_for(lambda d: d["status"] == "completed")
+            assert detail["approvals"] == []
+            frames = c.get(path + "/events", headers=a).text
+            events = [
+                json.loads(line[5:]) for line in frames.splitlines() if line.startswith("data:")
+            ]
+            finished = [e for e in events if e["type"] == "tool.finished"]
+            assert len(finished) == 1
+            assert finished[0]["data"]["error_code"] == "policy_denied"
+            assert finished[0]["data"]["status"] == "denied"
+            assert not any(e["type"].startswith("approval.") for e in events)
     finally:
         hold.clear()
         proc.terminate()

@@ -69,6 +69,7 @@ services:
       OMNIASSISTANT_AGENT_ENV_URL: ${OMNIASSISTANT_AGENT_ENV_URL:-}
       OMNIASSISTANT_AGENT_ENV_TOKEN: ${OMNIASSISTANT_AGENT_ENV_TOKEN:-}
       OMNIASSISTANT_THINKING: ${OMNIASSISTANT_THINKING:-false}
+      OMNIASSISTANT_PERMISSION_RULES: ${OMNIASSISTANT_PERMISSION_RULES:-[]}
     volumes: [snapshots:/data/snapshots:ro, artifacts:/data/artifacts, journal:/data/private]
     restart: on-failure
   frontend:

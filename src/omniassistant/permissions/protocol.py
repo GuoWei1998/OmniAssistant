@@ -10,6 +10,7 @@ class ApprovalRequest:
     workspace: str
     preview: str
     step: int = 0
+    policy_revision: int = 0
 
 
 class ApprovalHandler(Protocol):
