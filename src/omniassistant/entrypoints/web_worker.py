@@ -18,7 +18,8 @@ from omniassistant.application import execute
 from omniassistant.bootstrap import build_engine
 from omniassistant.config import Settings
 from omniassistant.configuration import ConfigService
-from omniassistant.contracts.requests import CompactIntent, TaskIntent
+from omniassistant.contracts.plans import PlanRef
+from omniassistant.contracts.requests import CompactIntent, ConfirmPlanIntent, TaskIntent
 from omniassistant.errors import ExecutionError
 from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.infrastructure.transport.worker_protocol import (
@@ -116,20 +117,23 @@ class Job:
         resolved = ConfigService.for_worker(claim["config"], self.worker.settings)
         config = resolved.values
         compact = claim["kind"] == "compact"
+        mode = claim.get("mode", "execute")
+        confirmation = claim.get("confirmed_plan")
+        sid = uuid_key(claim["session_id"])
         root = (
             self.worker.snapshots / uuid_key(claim["snapshot_id"])
             if claim["snapshot_id"]
-            else self.directory / "empty"
+            else self.worker.private / "empty" / sid
         )
         if not claim["snapshot_id"]:
-            root.mkdir(exist_ok=True)
+            root.mkdir(parents=True, exist_ok=True)
         uploads = verify_snapshot(root, claim["manifest"])
-        sid = uuid_key(claim["session_id"])
         sessions = self.worker.private / "sessions"
         store = JournalRepository(sessions)
         session = (
             store.load(root, sid) if store.path(sid).exists() else Session(root, session_id=sid)
         )
+        session.user_id = claim.get("user_id", "local")
         settings = self.worker.settings
         provider = DeepSeekProvider(
             settings.api_key,
@@ -181,11 +185,29 @@ class Job:
         )
         try:
             await self.check()
-            intent = (
-                CompactIntent(claim["task"], config, self.run, resolved)
-                if compact
-                else TaskIntent(claim["task"], config, self.run, resolved)
-            )
+            decision = claim.get("plan_decision")
+            if decision and not session.interrupted:
+                try:
+                    ref = PlanRef(decision["plan_id"], decision["version"])
+                    current = runtime.get_plan(session, ref)
+                    if current.status == "pending" and decision["status"] == "rejected":
+                        runtime.reject_plan(session, ref)
+                    elif (
+                        current.status in ("pending", "approved")
+                        and decision["status"] == "invalidated"
+                    ):
+                        runtime.invalidate_plan(
+                            session, ref, decision.get("reason") or "host_invalidated"
+                        )
+                except ValueError:
+                    # Never synthesize missing private evidence from the public projection.
+                    pass
+            if compact:
+                intent = CompactIntent(claim["task"], config, self.run, resolved)
+            elif confirmation:
+                intent = ConfirmPlanIntent(PlanRef(**confirmation), config, self.run, resolved)
+            else:
+                intent = TaskIntent(claim["task"], config, self.run, resolved, mode=mode)
             running = asyncio.create_task(execute(runtime, session, intent))
             try:
                 while not running.done():
@@ -212,6 +234,24 @@ class Job:
                         {"path": name, "id": hashlib.sha256(name.encode()).hexdigest()}
                     )
                 temp.rename(destination)
+            projection = None
+            if result.plan or confirmation:
+                try:
+                    reference = result.plan or PlanRef(**confirmation)
+                    plan = runtime.get_plan(session, reference)
+                    projection = {
+                        key: getattr(plan, key)
+                        for key in (
+                            "plan_id",
+                            "version",
+                            "text",
+                            "status",
+                            "reason",
+                            "execution_run_id",
+                        )
+                    }
+                except ValueError:
+                    pass
             return {
                 "status": result.status
                 if session.usable and not (self.sandbox and self.sandbox.broken)
@@ -224,6 +264,7 @@ class Job:
                 "artifacts": artifacts,
                 "removed_paths": self.sandbox.removed_paths if self.sandbox else [],
                 "context_report": result.context_report,
+                "plan": projection,
             }
         finally:
             await provider.aclose()

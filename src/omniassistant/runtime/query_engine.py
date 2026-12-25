@@ -138,6 +138,18 @@ class QueryEngine:
     def reject_plan(self, session, ref):
         return self._review_plan(session, lambda journal: PlanService.reject(session, journal, ref))
 
+    def invalidate_plan(self, session, ref, reason):
+        """Trusted host control, used to replay a Web cancellation before the next Run."""
+        return self._review_plan(
+            session,
+            lambda journal: PlanService.invalidate(
+                session,
+                journal,
+                PlanService.select(session, ref),
+                reason,
+            ),
+        )
+
     def _review_plan(self, session, action):
         if self._active or session.interrupted or not session.usable:
             raise PlanError(
@@ -423,6 +435,12 @@ class QueryEngine:
                 )
             if events is not None:
                 try:
+                    if confirmation is not None and plan is not None and status != "completed":
+                        current = session.plans[(plan.plan_id, plan.version)]
+                        if current.status != "invalidated":
+                            plan = PlanService.invalidate(
+                                session, journal, current, f"execution_{status}"
+                            )
                     if status == "completed" and mode == "plan" and session.usable:
                         plan = PlanService.propose(
                             session,

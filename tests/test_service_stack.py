@@ -49,6 +49,38 @@ def test_web_task_approval_export_and_replay(tmp_path):
                 msgs = data["messages"]
                 turn = max(i for i, m in enumerate(msgs) if m["role"] == "user")
                 calls = sum(m["role"] == "tool" for m in msgs[turn:])
+                if "PLAN mode (read-only)" in msgs[0].get("content", ""):
+                    message = {
+                        "role": "assistant",
+                        "content": "计划：将 sample.txt 改为 fixed，并读取验证。",
+                    }
+                    if not calls:
+                        message.update(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": "plan-read",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": '{"path":"sample.txt"}',
+                                    },
+                                }
+                            ],
+                        )
+                    self.respond(
+                        200,
+                        {
+                            "choices": [
+                                {
+                                    "message": message,
+                                    "finish_reason": "tool_calls" if not calls else "stop",
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+                        },
+                    )
+                    return
                 if "请合并此前摘要和对话" in msgs[-1].get("content", ""):
                     from omniassistant.context.compaction import HEADINGS
 
@@ -458,6 +490,191 @@ def test_web_task_approval_export_and_replay(tmp_path):
             wait_for(lambda d: d["status"] == "cancelled")
 
             # The real Web automatic-approval path must never receive a policy-denied call.
+            # Plans survive reload and remain distinct from the user's automatic tool approvals.
+            c.put(setting, headers=a, json={"enabled": True}).raise_for_status()
+
+            def propose():
+                fresh = post("/sessions", {"workspace_id": w})["id"]
+                response = c.post(
+                    f"/sessions/{fresh}/runs",
+                    headers={**a, "Idempotency-Key": uuid4().hex},
+                    json={**payload, "task": "Plan sample change", "mode": "plan"},
+                )
+                response.raise_for_status()
+                return fresh, "/runs/" + response.json()["data"]["run_id"]
+
+            planned_session, path = propose()
+            before_plan = writes.count(b"fixed")
+            planned = wait_for(lambda d: d["status"] == "completed")
+            assert planned["mode"] == "plan" and planned["approvals"] == []
+            assert writes.count(b"fixed") == before_plan  # Initial input upload is allowed.
+            assert not planned["artifact_manifest"]
+            assert planned["configuration"]["values"]["model"] == "deepseek-flash"
+            assert "api_key" not in json.dumps(planned["configuration"])
+            detail = c.get(f"/sessions/{planned_session}", headers=a).json()["data"]
+            plan = detail["plan"]
+            assert plan["status"] == "pending" and detail["session"]["current_snapshot_id"] is None
+            assert "inputs" not in plan
+            plan_endpoint = f"/sessions/{planned_session}/plans/{plan['plan_id']}/{plan['version']}"
+            assert (
+                c.post(
+                    plan_endpoint + "/confirm", headers={**b, "Idempotency-Key": uuid4().hex}
+                ).status_code
+                == 404
+            )
+            assert c.post(plan_endpoint + "/reject", headers=b).status_code == 404
+            assert (
+                c.post(
+                    f"/sessions/{planned_session}/runs",
+                    headers={**a, "Idempotency-Key": uuid4().hex},
+                    json={"task": "continue", "mode": "execute"},
+                ).status_code
+                == 409
+            )
+            confirm_headers = {**a, "Idempotency-Key": uuid4().hex}
+            confirmed = c.post(plan_endpoint + "/confirm", headers=confirm_headers)
+            confirmed.raise_for_status()
+            execution_id = confirmed.json()["data"]["run_id"]
+            assert (
+                c.post(plan_endpoint + "/confirm", headers=confirm_headers).json()["data"]["run_id"]
+                == execution_id
+            )
+            assert (
+                c.post(
+                    plan_endpoint + "/confirm", headers={**a, "Idempotency-Key": uuid4().hex}
+                ).status_code
+                == 409
+            )
+            path = "/runs/" + execution_id
+            executed = wait_for(lambda d: d["status"] == "completed")
+            assert (
+                executed["mode"] == "execute"
+                and executed["confirmed_plan"]["plan_id"] == plan["plan_id"]
+            )
+            assert len(executed["approvals"]) == 1 and writes.count(b"fixed") == before_plan + 1
+            recovered = c.get(f"/sessions/{planned_session}", headers=a).json()["data"]["plan"]
+            assert (
+                recovered["execution_run_id"] == execution_id and recovered["status"] == "approved"
+            )
+
+            # Cancel a confirmed task at its tool approval; the version must stay consumed.
+            c.put(setting, headers=a, json={"enabled": False}).raise_for_status()
+            cancel_session, path = propose()
+            wait_for(lambda d: d["status"] == "completed")
+            plan = c.get(f"/sessions/{cancel_session}", headers=a).json()["data"]["plan"]
+            plan_endpoint = f"/sessions/{cancel_session}/plans/{plan['plan_id']}/{plan['version']}"
+            result = c.post(
+                plan_endpoint + "/confirm", headers={**a, "Idempotency-Key": uuid4().hex}
+            )
+            result.raise_for_status()
+            path = "/runs/" + result.json()["data"]["run_id"]
+            wait_for(lambda d: d["status"] == "waiting_approval")
+            c.post(path + "/cancel", headers=a).raise_for_status()
+            wait_for(lambda d: d["status"] == "cancelled")
+            assert (
+                c.get(f"/sessions/{cancel_session}", headers=a).json()["data"]["plan"]["status"]
+                == "invalidated"
+            )
+            assert (
+                c.post(
+                    plan_endpoint + "/confirm", headers={**a, "Idempotency-Key": uuid4().hex}
+                ).status_code
+                == 409
+            )
+
+            rejected_session, path = propose()
+            wait_for(lambda d: d["status"] == "completed")
+            plan = c.get(f"/sessions/{rejected_session}", headers=a).json()["data"]["plan"]
+            plan_endpoint = (
+                f"/sessions/{rejected_session}/plans/{plan['plan_id']}/{plan['version']}"
+            )
+            c.post(plan_endpoint + "/reject", headers=a).raise_for_status()
+            assert (
+                c.get(f"/sessions/{rejected_session}", headers=a).json()["data"]["plan"]["status"]
+                == "rejected"
+            )
+            assert (
+                c.post(
+                    plan_endpoint + "/confirm", headers={**a, "Idempotency-Key": uuid4().hex}
+                ).status_code
+                == 409
+            )
+            result = c.post(
+                f"/sessions/{rejected_session}/runs",
+                headers={**a, "Idempotency-Key": uuid4().hex},
+                json={**payload, "task": "Improve this plan", "mode": "plan"},
+            )
+            result.raise_for_status()
+            path = "/runs/" + result.json()["data"]["run_id"]
+            wait_for(lambda d: d["status"] == "completed")
+            assert (
+                c.get(f"/sessions/{rejected_session}", headers=a).json()["data"]["plan"]["version"]
+                == plan["version"] + 1
+            )
+
+            # Configuration edits invalidate a pending version permanently, even
+            # when the catalog is restored. The failed confirmation commits that state.
+            stale = c.get(f"/sessions/{rejected_session}", headers=a).json()["data"]["plan"]
+            admin_login = c.post(
+                "/auth/login",
+                json={
+                    "username": env["ADMIN_USERNAME"],
+                    "password": env["ADMIN_PASSWORD"],
+                },
+            )
+            admin_login.raise_for_status()
+            admin = {"Authorization": "Bearer " + admin_login.json()["data"]["access_token"]}
+            models = c.get("/admin/models", headers=admin).json()["data"]
+            catalog = next(row for row in models if row["model_id"] == "deepseek-flash")
+            catalog_path = "/admin/models/" + catalog["model_id"]
+            stale_endpoint = (
+                f"/sessions/{rejected_session}/plans/{stale['plan_id']}/{stale['version']}/confirm"
+            )
+            try:
+                c.put(
+                    catalog_path,
+                    headers=admin,
+                    json={
+                        **catalog,
+                        "default_limit": catalog["default_limit"] + 1000,
+                    },
+                ).raise_for_status()
+                assert (
+                    c.post(
+                        stale_endpoint, headers={**a, "Idempotency-Key": uuid4().hex}
+                    ).status_code
+                    == 409
+                )
+            finally:
+                c.put(catalog_path, headers=admin, json=catalog).raise_for_status()
+            stale = c.get(f"/sessions/{rejected_session}", headers=a).json()["data"]["plan"]
+            assert stale["status"] == "invalidated" and stale["reason"] == "configuration_changed"
+            assert (
+                c.post(stale_endpoint, headers={**a, "Idempotency-Key": uuid4().hex}).status_code
+                == 409
+            )
+
+            # Planning over an existing successful version plus attachments must keep
+            # the exact planning snapshot when confirmed (merging again changes its ID).
+            c.put(setting, headers=a, json={"enabled": True}).raise_for_status()
+            result = c.post(
+                f"/sessions/{planned_session}/runs",
+                headers={**a, "Idempotency-Key": uuid4().hex},
+                json={**payload, "task": "Plan another change", "mode": "plan"},
+            )
+            result.raise_for_status()
+            path = "/runs/" + result.json()["data"]["run_id"]
+            wait_for(lambda d: d["status"] == "completed")
+            plan = c.get(f"/sessions/{planned_session}", headers=a).json()["data"]["plan"]
+            assert plan["status"] == "pending"
+            result = c.post(
+                f"/sessions/{planned_session}/plans/{plan['plan_id']}/{plan['version']}/confirm",
+                headers={**a, "Idempotency-Key": uuid4().hex},
+            )
+            result.raise_for_status()
+            path = "/runs/" + result.json()["data"]["run_id"]
+            wait_for(lambda d: d["status"] == "completed")
+
             proc.terminate()
             proc.wait(timeout=10)
             env["OMNIASSISTANT_PERMISSION_RULES"] = json.dumps(

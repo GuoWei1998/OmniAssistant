@@ -222,6 +222,25 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                                 session_id=session.session_id,
                                 usable=session.usable,
                                 mode=arguments.mode,
+                                next_mode=arguments.mode,
+                                last_run_mode=session.last_mode,
+                                execution_environment=execution_mode,
+                                configuration=resolved.snapshot(),
+                            )
+                            latest = next(reversed(session.plans.values()), None)
+                            value["plan"] = (
+                                {
+                                    key: getattr(latest, key)
+                                    for key in (
+                                        "plan_id",
+                                        "version",
+                                        "status",
+                                        "reason",
+                                        "execution_run_id",
+                                    )
+                                }
+                                if latest
+                                else None
                             )
                             print(json.dumps(value), file=sys.stderr)
                         case "help":

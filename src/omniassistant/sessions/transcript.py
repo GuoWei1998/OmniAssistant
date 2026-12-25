@@ -21,6 +21,7 @@ class Session:
     interrupted: bool = False
     journal_size: int = 0
     run_sequence: int = 0
+    last_mode: str | None = None
     plans: dict[tuple[str, int], PlanVersion] = field(default_factory=dict)
 
     def __post_init__(self):

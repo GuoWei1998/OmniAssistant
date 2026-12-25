@@ -51,6 +51,7 @@ class SessionWrite:
         )
         session.model = model
         session.run_sequence += 1
+        session.last_mode = mode
         session.interrupted = False
         session.history.extend(additions)
         return session.history

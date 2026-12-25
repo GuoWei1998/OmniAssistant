@@ -304,10 +304,10 @@ Agent env 在首次需要文件或已批准命令时创建沙箱，同一任务�
 | --- | --- |
 | 工具副作用与日志存在故障窗口 | 对结果不明情况停止继续；不能承诺完全可复现或恰好执行一次 |
 | 执行环境的底层能力不同 | 接口统一不等于隔离、路径策略和原子写入能力完全一致；真实环境仍需验收 |
-| Python 会话默认用户为 local | Web 执行进程未注入真实用户 ID，真实归属以后端为准；不可用私有日志默认用户字段做 Web 授权 |
+| Python 会话默认用户为 local | CLI 默认 local；Web Worker 从已认证的任务认领结果注入真实用户 ID，资源访问仍由 Backend 授权 |
 | 上下文 token 为估算，摘要可能丢失细节 | 保留原始日志并用真实用量校准，硬限仍可能触发 |
 | 进度存储只含少量内存状态 | 未投影配置、权限或审批，不应当作完整任务服务 |
-| 扩展机制尚未实现 | 无完整命令规格、动态配置编辑、能力刷新、任务 DAG、子 Agent、MCP/LSP、插件、Hooks、Web 计划确认交互或 Remote |
+| 扩展机制尚未实现 | 无完整命令规格、动态配置编辑、能力刷新、任务 DAG、子 Agent、MCP/LSP、插件、Hooks或 Remote |
 
 仓库中的 humanizer 是开发文档协作 Skill，产品 Runtime 当前不加载 Skills。命令行斜杠命令由自身分发，Web 不经过这条命令路径。
 
@@ -442,7 +442,15 @@ CapabilityAssembler 待实现。其职责占位为汇集工具、命令、上下
 
 #### 8.3.5 权限与审批：PermissionService / ApprovalService
 
-功能：根据宿主、用户、任务和工具规则决定允许、拒绝或询问，再由宿主完成审批。配置服务负责提供本次任务的参数；权限服务负责判断这些参数下的操作是否获准。
+本模块管理工具操作的授权与审批，并约束 Plan 的只读运行和确认执行。配置、权限判定、工具审批和计划确认分别承担以下职责。
+
+| 模块 | 负责 | 输出 |
+| --- | --- | --- |
+| ConfigService | 合并、校验并固定任务参数 | 生效配置及逐字段来源 |
+| PermissionService | 组合工具、宿主、用户、任务规则及模式限制 | allow / ask / deny、策略修订号及判定来源 |
+| ApprovalService | 为 ask 操作等待宿主决定，检查审批期限与返回值 | 本次工具调用的审批结果 |
+| PlanService | 保存计划版本，核验确认条件并绑定执行任务 | 计划状态、失效原因和执行关联 |
+| ToolExecutor | 在执行前落实权限、审批和预检复查 | 工具结果或拒绝原因 |
 
 ##### 职责与调用架构
 
@@ -467,20 +475,20 @@ flowchart TD
     Recheck --> Execute[工具执行 → ExecutionWorkspace]
 ```
 
-上图包含当前权限流程及后续计划确认流程。Plan 只读运行已实现，Runtime／CLI 已支持计划版本确认及执行任务关联，Web 接入仍待实现。PermissionService 已合并工具基础要求及宿主、用户、任务规则；ApprovalService 只为 ask 记录请求、等待宿主决定，仅返回明确的 true 才视为批准。ToolExecutor 在预检前、审批前后和执行入口检查权限，并在批准后重新预检、比较指纹。Web 审批的授权、状态和持久化归后端，Runtime 不保存第二套权威决定。
+工具执行按图中的流程授权：deny 直接拒绝，allow 进入执行前复查，ask 等待宿主审批。ToolExecutor 在预检前、审批前后和执行入口检查权限，批准后重新预检并比较指纹。CLI 提供终端交互，Web 后端负责用户授权、审批决定及持久化，评测使用自身审批回调。计划版本确认是独立控制流程，规则见下文。
 
-##### 配置来源与生效时间（第一步，已实现）
+##### 配置来源与生效时间
 
 配置分为连接配置和执行配置。API Key、服务地址及访问令牌由宿主读取，保留在连接对象中；它们不进入执行配置快照。执行配置包含模型、thinking、上下文窗口、压缩参数、步数、超时、输出及文件大小限制。
 
 | 入口 | 来源与优先级 | 冻结和生效时间 |
 | --- | --- | --- |
-| CLI | 默认值 → 宿主默认值 → 指定的 .env → 进程环境变量 → 显式 CLI 参数 | 启动时解析；每次提交携带不可变快照。当前 REPL 不支持动态修改配置 |
+| CLI | 默认值 → 宿主默认值 → 指定的 .env → 进程环境变量 → 显式 CLI 参数 | 启动时解析；每次提交携带不可变快照。REPL 内不动态修改配置 |
 | 评测 | 默认值 → 宿主配置 → 指定的 .env → 进程环境变量 | 每题启动适配器时解析，提交后固定 |
 | Web | 默认值 → Backend 环境变量；模型由会话绑定，窗口和上下文限额由模型目录提供 | Backend 启动时读取环境变量；提交 Run 时读取当前模型目录并保存完整快照。Worker 认领后使用该快照 |
 | 直接调用 Runtime | 调用方传入 RunConfig，可附带 ResolvedConfig 来源信息 | 提交时固定；未提供来源时，各字段记为 caller |
 
-CLI 的宿主默认步数保留为 20，Web 和评测默认 80。配置服务预留“用户设置 → 单次请求覆盖”的合并层，但当前没有对应 Web 编辑接口。Web 请求不能任意覆盖执行配置；AGENTS.md、模型回复和工具输出也不是配置来源。模型目录的窗口与限额独立于通用环境参数，Worker 不用自己的同名环境变量覆盖新任务快照。
+CLI 的宿主默认步数为 20，Web 和评测默认 80。配置服务支持可信调用方传入用户设置和单次请求覆盖，Web 不提供这些字段的编辑接口。Web 请求不能任意覆盖执行配置；AGENTS.md、模型回复和工具输出也不是配置来源。模型目录的窗口与限额独立于通用环境参数，Worker 不用自己的同名环境变量覆盖新任务快照。
 
 ConfigService 输出 ResolvedConfig，包含不可变 RunConfig 和每个字段的来源；序列化格式为 schema_version、values、sources。CLI 的 /config 展示这份结果。字段按白名单合并，未知字段、非法类型或越界值在执行前拒绝；权限、自动审批与凭据不属于可合并字段。
 
@@ -488,22 +496,22 @@ ConfigService 输出 ResolvedConfig，包含不可变 RunConfig 和每个字段�
 
 - 修改 .env 或环境变量后，CLI／评测需重新启动，Backend 需重启或重建容器。Settings 只读显式指定的文件，不修改进程环境，也不向父目录寻找配置。
 - 管理员修改模型目录后，仅影响之后提交的任务；已排队和执行中的任务保持原配置。同一会话仍绑定原模型。
-- Web 快照保存在现有 runs.config_snapshot 的 runtime_config 内，原模型价格字段保留。运行开始时，私有 Trace 与会话 Journal 的 started 记录也追加配置快照。无需新增数据库列或改写历史日志。
-- 升级前排队的任务只有模型快照：保留旧默认行为，Worker 读取 thinking 时标记来源为 legacy_worker。新格式缺字段、版本不支持或与模型字段冲突时直接拒绝，不能悄悄回落到默认值。
+- Web 配置快照保存在 runs.config_snapshot 的 runtime_config 内，同一记录保存模型价格。私有 Trace 的 run.started 与会话 Journal 的 started 记录保存本次配置快照。
+- 兼容旧任务时，若仅有模型快照，Worker 使用旧默认规则，读取 thinking 时标记来源为 legacy_worker。新格式缺字段、版本不支持或与模型字段冲突时直接拒绝，不能悄悄回落到默认值。
 - 会话恢复重放消息，不自动重新执行旧任务。新提交的任务使用当前解析结果，旧快照留作排查证据；重试失败模型请求仍使用同一任务配置。
 
 例如，任务 A 提交时上下文限额为 200000，随后管理员改为 300000：A 即使仍在排队也使用 200000，新任务 B 使用 300000。修改 Backend 的步数环境变量要重启服务后才影响新提交的任务。
 
-##### 权限规则组合（第二步，已实现）
+##### 权限规则组合
 
-PermissionService 只返回 allow、ask 或 deny，以及策略修订号和判定来源，不调用界面、不记录用户批准。ApprovalService 只处理 ask：CLI 由终端询问，Web 由后端处理人工或自动审批，评测使用自身审批回调。工具执行器根据两者的结果决定是否继续。
+权限规则由可信宿主装配，PermissionService 判定时不调用界面，也不记录用户批准。只有 ask 进入 ApprovalService；自动审批也必须经过这条路径。
 
 | 规则来源 | 接入方式 | 作用范围 |
 | --- | --- | --- |
 | 工具 | requires_approval 基础要求 | 写入和命令始终至少为 ask；读取和搜索默认为 allow |
 | 宿主 | PermissionService 的 host_rules；三个入口从 OMNIASSISTANT_PERMISSION_RULES 装配 | 当前运行时；Web 配置放在 Worker 环境中 |
-| 用户 | 可信宿主注入 user_rules | 当前运行时；尚无 Web 用户规则编辑或持久化接口 |
-| 任务 | TaskIntent.permission_rules，使用不可变元组 | 仅本次 Run，不带入下一次提问；尚无对应 Web 请求字段 |
+| 用户 | 可信宿主注入 user_rules | 当前运行时；Web 不提供用户规则编辑或持久化接口 |
+| 任务 | TaskIntent.permission_rules，使用不可变元组 | 仅本次 Run，不带入下一次提问；Web 不接受任务规则字段 |
 
 规则字段为 tool、decision、environment。tool 支持完整工具名或单独的星号，environment 支持 local、sandbox、evaluation 或星号；省略 environment 表示全部环境。只匹配工具与环境，不按路径或命令文本推断授权，不提供文件级 ACL。Workspace 原有路径和隔离限制继续生效；若要禁止 Agent 修改文件，必须同时考虑写入工具和命令工具。
 
@@ -511,7 +519,7 @@ PermissionService 只返回 allow、ask 或 deny，以及策略修订号和判�
 
 例如，在 .env 或进程环境中将 OMNIASSISTANT_PERMISSION_RULES 配置为 JSON 数组：`[{"tool":"execute_command","decision":"deny","environment":"sandbox"}]`。重启 Worker 后，沙箱命令会直接得到 policy_denied；即使用户已打开自动审批，也不会生成这次工具审批。CLI 的 /permissions 可查看装配后的规则。规则内容独立于 RunConfig，不允许通过普通任务配置、AGENTS.md 或模型回复覆盖。
 
-##### 审批有效性、变更与失败（已实现）
+##### 审批有效性、变更与失败
 
 审批只覆盖一次工具调用的原始参数、预检内容及策略修订号。每次请求生成独立 approval_id，私有日志与 Web 审批记录沿用同一标识；不同工具调用不复用旧批准。交给审批回调的参数是深拷贝，回调修改它不会改变实际执行参数。批准后需要重新检查：
 
@@ -534,19 +542,19 @@ ApprovalService 将宿主返回的 bool 或 ApprovalDecision 归一为 ApprovalO
 
 默认审批期限为 300 秒；可信宿主可通过 QueryEngine 的 approval_timeout_s 注入。Web 沿用 Worker 的 APPROVAL_TIMEOUT_SECONDS（默认 300，范围 1–3600），同时约束本地等待和后端截止时间。该期限属于宿主审批控制，不是模型可覆盖的 RunConfig 字段；工具执行超时仍由 tool_timeout_s 控制。
 
-approval.resolved 记录用户或宿主的结果及 approval_id；批准随后因策略、文件或期限变化而不能使用时，追加 approval.invalidated 和原因。Web 后端保留“用户曾批准”的事实，工具结果说明实际未执行的原因，不能把用户批准直接当作工具已执行。后端已有到期扫描、重复决定幂等及冲突检查；到期或取消后的迟到批准返回 409。无需新增审批表或公开 API。
+approval.resolved 记录用户或宿主的结果及 approval_id；批准随后因策略、文件或期限变化而不能使用时，追加 approval.invalidated 和原因。Web 后端保留“用户曾批准”的事实，工具结果说明实际未执行的原因，不能把用户批准直接当作工具已执行。后端通过到期扫描、幂等处理和冲突检查维护审批状态；到期或取消后的迟到批准返回 409。
 
-宿主可通过 PermissionService.replace_rules 替换宿主或用户规则。变更后修订号递增，已经在等待的批准失效；任务规则在提交后不变。内置入口仍在启动时加载环境配置，没有远程热更新接口。检查落实到工具执行入口，不保证中止或回滚已经开始的命令，也不承诺跨进程原子撤权。
+宿主可通过 PermissionService.replace_rules 替换宿主或用户规则。变更后修订号递增，已经在等待的批准失效；任务规则在提交后不变。内置入口在启动时加载环境配置，不提供远程热更新接口。检查落实到工具执行入口，不保证中止或回滚已经开始的命令，也不承诺跨进程原子撤权。
 
-每次 Run 开始时将权限规则和修订号写入私有 Trace 的 permissions；各检查点追加 permission.evaluated，记录工具、阶段、决定、来源及修订号。拒绝原因通过现有 tool.finished 进入 Web 公开事件，不公开完整策略。恢复历史不会恢复旧授权，新任务按当前宿主策略判定。本步不新增数据库表，不改变 Web 审批接口。
+每次 Run 开始时将权限规则和修订号写入私有 Trace 的 permissions；各检查点追加 permission.evaluated，记录工具、阶段、决定、来源及修订号。拒绝原因通过 tool.finished 进入 Web 公开事件，不公开完整策略。恢复历史不会恢复旧授权，新任务按当前宿主策略判定。
 
-##### Plan 只读执行（第三步，已实现）
+##### Plan 只读执行
 
 Plan 模式让 Agent 先读取和分析，再输出用户可审阅的实施计划。它适合范围不清、改动较大或需要先确认方案的任务，可以在写文件前明确影响范围和验证方法。
 
 Plan 使用不可变的 TaskIntent.mode，取值为 plan 或 execute，默认 execute。它由可信宿主选择，不放入可合并的 RunConfig，也不从 AGENTS.md、用户问题或模型回复推断。一次 Run 内保持不变，没有模型可调用的退出 Plan 工具。
 
-当前入口为 Runtime API 和 CLI。命令示例：`uv run omniassistant --workspace ./ --mode plan "分析文件修改方案，只输出计划"`。该进程中的后续普通提问也使用 plan；/status 和 /permissions 展示模式。新启动或恢复会话时仍需显式传入 --mode plan，历史模式只用于审计，不覆盖本次宿主选择；已有待确认计划时，直接 Execute 会被阻止，必须明确确认版本。Web HTTP、Worker 任务提交和页面模式切换尚未接入，Web 及评测现有入口继续默认 execute。
+Runtime API、CLI 和 Web 均可选择 Plan 模式。命令示例：`uv run omniassistant --workspace ./ --mode plan "分析文件修改方案，只输出计划"`。该进程中的后续普通提问也使用 plan；/status 和 /permissions 展示模式。新启动或恢复会话时仍需显式传入 --mode plan，历史模式只用于审计，不覆盖本次宿主选择；已有待确认计划时，直接 Execute 会被阻止，必须明确确认版本。Web 在输入框选择下一条模式，后端提交时固定，Worker 按认领结果构造执行意图；评测入口仍默认 execute。
 
 执行限制由三处落实：
 
@@ -560,7 +568,7 @@ Plan 沿用普通模型循环、工具结果配对、预算、压缩和取消流
 
 实现入口：[模式契约](../../src/omniassistant/contracts/modes.py)、[只读环境](../../src/omniassistant/services/workspace/read_only.py)、[Plan 验收](../../tests/test_plan_mode.py)。
 
-##### 计划确认与执行切换（第四步，已实现）
+##### 计划确认与执行切换
 
 计划生成后结束本次 Plan Run，不占用等待确认的活动任务。PlanService 管理计划版本；QueryEngine 提供确认执行入口；SessionWrite 在同一会话写锁内追加计划记录和状态。自动工具审批不触发计划确认，计划确认也不代替工具审批。
 
@@ -605,17 +613,26 @@ CLI 在同一交互会话中支持以下命令，也可通过 --resume 恢复后
 
 例如，先用 `uv run omniassistant --execution local --mode plan "分析项目并提出修改计划"` 生成计划，输出会给出 ID、版本和状态；再用 `uv run omniassistant --execution local --resume last "/plan"` 审阅，最后用同样的 --resume 与 `/approve-plan PLAN_ID VERSION` 确认。确认时保持生成计划时的模型、运行配置和执行环境一致。若会话里有未执行或已失效计划，想改为无关任务，应新建会话；不能把普通问题当作默认确认。
 
-当前持久化范围是 Runtime／CLI 的 Journal，不新增 Backend 表、HTTP 或 MQ 计划接口；Web 模式选择、用户身份接入及确认界面留到第五步。新的 Runtime 能读取旧 Journal，旧代码不认识新增 plan 记录，回退时需保留备份并使用匹配版本。实现及验收见 [PlanService](../../src/omniassistant/plans.py)、[依赖采集与执行前校验](../../src/omniassistant/services/workspace/plan_inputs.py)、[计划确认测试](../../tests/test_plan_confirmation.py)。
+完整计划及依赖保存在 Journal；Web 通过公开投影与确认接口接入，不从数据库投影重建执行证据。Journal 兼容和回退规则见[数据模型](data-model.md)。实现及验收见 [PlanService](../../src/omniassistant/plans.py)、[依赖采集与执行前校验](../../src/omniassistant/services/workspace/plan_inputs.py)、[计划确认测试](../../tests/test_plan_confirmation.py)。
 
-##### 分步交付与验收
+##### 宿主交互、取消与重连
 
-| 步骤 | 交付与验收 |
-| --- | --- |
-| 1. 配置来源和生效时间 | 已实现：合并优先级、字段来源、不可变快照；验证排队任务配置固定、无凭据进入快照、非法配置拒绝和旧任务兼容 |
-| 2. 权限组合 | 已实现：宿主／用户／任务规则合并、拒绝优先、自动审批边界、批准后权限和指纹复查；用户及任务规则的 Web 编辑入口后续提供 |
-| 3. Plan 只读执行 | 已实现：Runtime／CLI 固定模式、只读工具定义、权限和 Workspace 双重拦截、跳过文件导出；本地、沙箱和评测环境验收通过 |
-| 4. 计划确认与执行 | 已实现：Runtime／CLI 版本持久化、显式确认、新 Run 绑定、失效校验、并发与重复确认保护；Web 交互后续接入 |
-| 5. 宿主交互 | 待实现：CLI 与 Web 展示生效配置、模式及计划确认状态，覆盖取消和重连 |
+CLI 的 /config 展示执行值及来源；/status 区分下一条普通输入模式与最近任务模式，并展示所选执行环境、配置和最新计划状态。/plan 查看指定版本正文，/approve-plan 只确认该版本。恢复会话读取历史状态，启动参数决定下一条普通输入模式，不恢复旧工具授权。
+
+Web 输入框提供“执行”和“规划（只读）”选项，选择保存在当前标签页的草稿中。页面顶部显示最近任务的实际模式，可展开查看提交时固定的配置和来源。模式选择不改变正在运行或已排队的任务；API Key 和服务连接信息不展示。
+
+计划卡展示版本、正文、待确认／已确认／已拒绝／已失效状态、失效原因及是否已绑定执行任务。用户点击“确认 vN 并执行”才向版本确认接口提交；自动工具审批不代替这一步。拒绝只改变计划状态，不调用模型；补充要求后重新规划生成新版本。
+
+Web 的职责分工如下：
+
+- Backend 保存 session_plans 公开投影和已认证的决定。确认时锁定会话，检查版本、状态、文件基础版本和当前配置，以幂等请求键创建独立 Execute Run 并绑定该版本。重复确认复用同键结果或返回冲突，不创建第二个执行任务。
+- Worker 使用真实用户 ID 恢复会话，将确认引用转换为 ConfirmPlanIntent。Journal 中的依赖校验仍由 Runtime 完成；私有证据缺失时不能放行。确认任务复用规划时的确切输入快照，重新规划可继承上一版规划输入及附件，不把 Plan 输入发布为会话成功版本。
+- 页面重新连接时重读会话、计划和任务详情，再按事件序号补读。未完成同步时禁用新提交和计划决定；连接断开不会取消任务，也不会重新发送确认。确认响应丢失时保留请求键并刷新服务端状态。
+- 停止先提交取消请求，展示“正在停止”，最终状态由后端返回。已绑定执行任务的版本保持占用；取消、失败或中断后标记失效，不能重新执行同一版本。Runtime 取消路径同步追加计划失效记录；排队取消等未进入 Runtime 的决定在后续任务认领时同步。
+
+存储与接口字段见[数据模型](data-model.md)及[接口契约](contracts.md)。前端状态与重连规则见[前端设计](frontend.md)。
+
+##### 代码与验证入口
 
 代码入口：[配置服务](../../src/omniassistant/configuration/service.py)、[Backend 配置快照](../../backend/src/main/java/com/omniassistant/RunConfiguration.java)、[权限与审批服务](../../src/omniassistant/permissions/service.py)、[审批协议](../../src/omniassistant/permissions/protocol.py)。配置回归见 [test_configuration.py](../../tests/test_configuration.py)，权限回归见 [test_permissions.py](../../tests/test_permissions.py)，审批生命周期见 [test_approval_lifecycle.py](../../tests/test_approval_lifecycle.py)，Web 自动审批及到期边界见 [test_service_stack.py](../../tests/test_service_stack.py)。
 

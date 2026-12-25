@@ -23,15 +23,17 @@ JSON 响应由 ApiResponses 包为 {"code":"OK","message":"","data":...}。Respo
 | GET /workspaces/{id}/snapshots | 快照列表 |
 | POST /workspaces/{id}/snapshots/merge | 快照 ID 数组，后出现的同路径文件优先 |
 | POST /sessions | workspace_id、可选 model_id/title |
-| POST /sessions/start | 首次 task、workspace_id、model_id、snapshot_id、export_paths；需 Idempotency-Key |
+| POST /sessions/start | 首次 task、workspace_id、model_id、snapshot_id、export_paths、可选 mode；需 Idempotency-Key |
 | GET /sessions | offset、q、workspace；最多 100 条 |
-| GET /sessions/{id} | offset；返回 session 与最多 250 条 messages |
+| GET /sessions/{id} | offset；返回 session、最新 plan（可为空）与最多 250 条 messages |
 | PATCH /sessions/{id} | 修改 title |
 | DELETE /sessions/{id} | 归档会话，活动 Run 时受限 |
-| POST /sessions/{id}/runs | task、snapshot_id、export_paths；需 Idempotency-Key |
+| POST /sessions/{id}/runs | task、snapshot_id、export_paths、可选 mode；需 Idempotency-Key |
 | POST /sessions/{id}/compact | focus、snapshot_id；需 Idempotency-Key |
-| GET /sessions/{id}/runs | 历史 Run 列表 |
-| GET /runs/{id} | 状态、结果、审批和产物等 |
+| GET /sessions/{id}/runs | 含 mode 的历史 Run 列表 |
+| POST /sessions/{id}/plans/{plan}/{version}/confirm | 需 Idempotency-Key；202 返回新执行 run_id，重复同键返回原任务 |
+| POST /sessions/{id}/plans/{plan}/{version}/reject | 拒绝当前待确认版本；重复拒绝幂等 |
+| GET /runs/{id} | 状态、结果、审批、产物、mode、confirmed_plan、cancel_requested_at、configuration |
 | POST /runs/{id}/cancel | 请求取消 |
 | POST /runs/{id}/approvals/{approval} | {"approved":true或false} |
 | GET /runs/{id}/events | SSE，Last-Event-ID 默认 0 |
@@ -55,13 +57,19 @@ Content-Type: application/json
 
 快照 manifest 为 [{"path":"sample.txt","size":9,"sha256":"<完整指纹>"}]。传输每次最多 64 个文件，单文件 16 MiB，总量 64 MiB。路径是受限的工作区相对路径。快照合并入口最多接受 65 个来源，最终内容仍受文件数和大小限制。
 
+### Web 模式与计划字段
+
+mode 只接受 plan 或 execute，普通任务缺省为 execute；压缩固定 execute。新任务的 configuration 返回 {schema_version,values,sources}，仅包含白名单执行值及来源，不返回连接配置或价格字段；旧任务没有完整执行快照时可为空。
+
+会话详情的 plan 为 {plan_id,version,text,status,reason,source_run_id,execution_run_id,created_at,configuration}。状态为 pending、approved、rejected 或 invalidated；approved 表示已绑定执行任务，不代表执行成功。确认只接受最新待确认版本，不接受替代正文或新附件；文件、配置或版本失效返回 409。相同确认请求键复用原任务，不重新执行。
+
 ## 内部 HTTP 与 MQ
 
 内部 HTTP 使用 X-Worker-Token，不返回公共 API 包装体。
 
 | 路径 | 输入与作用 |
 | --- | --- |
-| POST /internal/runs/{id}/claim | attempt_id、worker_id；返回 granted、run_id、session_id、kind、task、snapshot_id、manifest、config、exports |
+| POST /internal/runs/{id}/claim | attempt_id、worker_id；返回 granted、run_id、session_id、user_id、kind、mode、confirmed_plan、plan_decision、task、snapshot_id、manifest、config、exports |
 | POST /internal/runs/{id}/control | attempt_id、可选 sandbox_id；返回 allowed、cancelled，并续租 |
 | GET /internal/runs/{id}/approvals/{a}?attempt=... | 审批状态；未落库可返回 pending |
 | POST /internal/heartbeat | 更新 Worker 心跳 |
@@ -74,8 +82,10 @@ RabbitMQ 队列均使用 agent.run. 前缀。默认 exchange 按队列名路由�
 | dispatch | Backend → Worker | version=1、run_id |
 | event | Worker → Backend | run_id、attempt_id、number、type、data |
 | approval | Worker → Backend | run_id、attempt_id、approval_id、step、tool、call_id、preview、deadline |
-| result | Worker → Backend | run_id、attempt_id、status、stop_reason、steps、usage、final_text、error、artifacts、removed_paths、context_report、last_number |
+| result | Worker → Backend | run_id、attempt_id、status、stop_reason、steps、usage、final_text、error、artifacts、removed_paths、context_report、可选 plan、last_number |
 | dlq | 错误投递 → Backend | 原消息及 RabbitMQ 死信元数据 |
+
+claim.plan_decision 只包含最新计划引用、状态与原因，用于将后端拒绝或失效决定同步到已有 Journal。result.plan 只包含计划引用、正文、状态、原因与执行关联，不携带读取证据；后端只据此维护公开投影。Worker 不根据投影补造私有执行依据。
 
 number 是每个 Run 的公开 Worker 事件序号，last_number 指定终态前必须接收的最后编号。它与 SSE seq、私有 Trace seq 分开计算。当前 claim、event、approval、result 没有统一版本字段校验，dispatch 的 version 也未被 Worker 强制验证。
 
@@ -101,7 +111,7 @@ data: {"version":1,"run_id":"...","seq":7,"type":"tool.finished","data":{"call_i
 | TaskIntent | task、config、可选 run_id/configuration/permission_rules/mode；mode 默认 execute |
 | ConfirmPlanIntent | plan（PlanRef）、config、可选 run_id/configuration/permission_rules；只供可信宿主确认入口使用 |
 | CompactIntent | focus、config、可选 run_id/configuration |
-| QueryEngine | submit、compact、confirm_plan、get_plan、revise_plan、reject_plan、cancel |
+| QueryEngine | submit、compact、confirm_plan、get_plan、revise_plan、reject_plan、invalidate_plan、cancel |
 | RunResult | run_id、status、stop_reason、steps、usage、log_path、final_text、error、export_path、context_report、plan（可选 PlanRef）、plan_status |
 | Message | role、content、tool_calls、tool_call_id、provider_state |
 | ToolCall | call_id、name、arguments_json |
@@ -120,7 +130,7 @@ TaskIntent.permission_rules 为不可变 PermissionRule 元组，仅限制本次
 
 ApprovalService 返回 ApprovalOutcome，状态为 approved、denied、timeout、unavailable 或 invalid_response，附带仅供当前进程使用的单调时钟期限；不序列化成可恢复授权。审批超时返回 approval_timeout，回调故障返回 approval_unavailable，非法返回值对应 approval_invalid_response。默认期限 300 秒，由 QueryEngine 的宿主参数 approval_timeout_s 注入；Web 使用现有 APPROVAL_TIMEOUT_SECONDS。私有 approval.resolved 新增 status/approval_id，批准失效追加 approval.invalidated（call_id、approval_id、reason）；Web 公开事件仍沿用现有格式。
 
-TaskIntent.mode 仅接受 execute 或 plan，由可信宿主在提交时固定。Plan 只向模型提供 read_file/search_code，执行器对其他工具返回 plan_read_only，ReadOnlyWorkspace 同时拒绝写入和命令，成功时不导出文件。Trace 的 run.started、权限快照和 Journal 的 started 均追加 mode，旧日志仍可重放。CLI 用 --mode plan 选择该模式；当前 Web HTTP／MQ 尚不传递模式，既有 Web 与评测入口保持 execute。计划由 Journal 的 plan 记录持久化。ConfirmPlanIntent 只接受明确版本，检查后绑定新 Execute Run；普通 TaskIntent 不得绕过未确认或已失效计划。Web 接入后续提供。
+TaskIntent.mode 仅接受 execute 或 plan，由可信宿主在提交时固定。Plan 只向模型提供 read_file/search_code，执行器对其他工具返回 plan_read_only，ReadOnlyWorkspace 同时拒绝写入和命令，成功时不导出文件。Trace 的 run.started、权限快照和 Journal 的 started 均追加 mode，旧日志仍可重放。CLI 用 --mode plan，Web 用提交字段 mode 选择该模式；旧任务及评测入口默认 execute。计划由 Journal 的 plan 记录持久化。ConfirmPlanIntent 只接受明确版本，检查后绑定新 Execute Run；普通 TaskIntent 不得绕过未确认或已失效计划。Web 版本确认接口经 Worker 转为 ConfirmPlanIntent，普通提问不允许传 confirmed_plan。
 
 CLI 命令由 [dispatcher.py](../../src/omniassistant/commands/dispatcher.py) 分发。当前注册项为 /new、/exit、/context、/status、/help、/resume、/config、/permissions，另有专用 /compact、/approve-plan；/plan 查看版本，/revise-plan 修改正文，/reject-plan 拒绝版本。未知命令报错。普通文本进入 TaskIntent，Web 文本不会经过此 Dispatcher。
 

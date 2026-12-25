@@ -16,12 +16,14 @@ class WorkApi {
     final Runs runs;
     final Realtime realtime;
     final ModelCatalog catalog;
+    final Plans plans;
 
-    WorkApi(ModelCatalog catalog, Realtime realtime, Db db, Runs runs) {
+    WorkApi(ModelCatalog catalog, Realtime realtime, Db db, Runs runs, Plans plans) {
         this.catalog = catalog;
         this.realtime = realtime;
         this.db = db;
         this.runs = runs;
+        this.plans = plans;
     }
 
     @Transactional
@@ -96,7 +98,7 @@ class WorkApi {
             select s.*, ws.manifest as current_files from sessions s
             left join workspace_snapshots ws on ws.id=s.current_snapshot_id where s.id=? and s.user_id=?
             """, id, p.getName());
-        return Map.of(
+        var result = new LinkedHashMap<String,Object>(Map.of(
             "session",
             s,
             "messages",
@@ -108,7 +110,9 @@ class WorkApi {
                 id,
                 Math.max(0, offset)
             )
-        );
+        ));
+        result.put("plan",plans.view(s));
+        return result;
     }
 
     @Transactional
@@ -151,11 +155,26 @@ class WorkApi {
         return runs.submit(p.getName(), id, action.equals("runs") ? "task" : "compact", key, b);
     }
 
+    @PostMapping("/sessions/{id}/plans/{plan}/{version}/confirm")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    Object confirmPlan(Principal p,@PathVariable String id,@PathVariable String plan,
+                       @PathVariable int version,@RequestHeader("Idempotency-Key") String key) {
+        var result = runs.confirmPlan(p.getName(),id,plan,version,key);
+        if (result instanceof Plans.Conflict conflict)
+            return ResponseEntity.status(409).body(new ApiResponses.Body("409",conflict.message(),null));
+        return result;
+    }
+
+    @PostMapping("/sessions/{id}/plans/{plan}/{version}/reject")
+    Object rejectPlan(Principal p,@PathVariable String id,@PathVariable String plan,@PathVariable int version) {
+        return runs.rejectPlan(p.getName(),id,plan,version);
+    }
+
     @GetMapping("/sessions/{id}/runs")
     Object history(Principal p, @PathVariable String id) {
         db.one("select id from sessions where id=? and user_id=?", id, p.getName());
         return db.rows(
-            "select id,status,kind,created_at,artifact_manifest from runs where session_id=? order by created_at desc",
+            "select id,status,kind,mode,created_at,artifact_manifest from runs where session_id=? order by created_at desc",
             id
         );
     }
@@ -164,12 +183,13 @@ class WorkApi {
     Object run(Principal p, @PathVariable String id) {
         var run = db.one(
             """
-            select id,session_id,kind,status,stop_reason,steps,input_tokens,output_tokens,cache_hit_tokens,final_text,error_message,artifact_manifest
+            select id,session_id,kind,mode,status,stop_reason,steps,input_tokens,output_tokens,cache_hit_tokens,final_text,error_message,artifact_manifest,confirmed_plan,cancel_requested_at,config_snapshot
             from runs where id=? and user_id=?
             """,
             id,
             p.getName()
         );
+        run.put("configuration",((com.fasterxml.jackson.databind.JsonNode)run.remove("config_snapshot")).path("runtime_config"));
         run.put(
             "approvals",
             db.rows(

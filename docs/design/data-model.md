@@ -5,7 +5,8 @@
 | 数据 | 权威写入方 | 存储 |
 | --- | --- | --- |
 | 用户、项目、Web Session、Run、审批、公开事件 | Java Backend | PostgreSQL |
-| 计划版本、读取依赖、确认状态及执行 Run 关联 | PlanService，经 SessionWrite 单写提交 | Session.plans 视图及同一 Journal 的 plan 记录；目前用于 Runtime／CLI |
+| 计划版本、读取依赖、确认状态及执行 Run 关联 | PlanService，经 SessionWrite 单写提交 | Session.plans 视图及同一 Journal 的 plan 记录；CLI 和 Web Worker 共用 |
+| Web 公开计划投影及已认证的决定 | Backend | PostgreSQL session_plans；不含私有读取证据 |
 | 有效模型历史、摘要和恢复标记 | Python SessionWrite | Session 对象及追加 Journal |
 | Run 当前步数和累计模型用量 | QueryEngine / QueryLoop | RunContext，结束时形成 RunResult |
 | RunView | StateStore reducer | 可重建的进程内状态 |
@@ -14,7 +15,7 @@
 | 每次任务导出的可下载文件 | Worker 写入，Backend 读取并提供下载 | artifacts 文件存储卷 |
 | 刷新令牌、事件缓存和控制通知 | Auth / Realtime / Worker | Redis |
 
-Web 数据库 Session 与 Python Session 通过会话 ID 对应。Web 使用 UUID 字符串，Worker 归一化后保存日志。CLI 使用本地生成的会话 ID。Python Session.user_id 默认为 local，真实 Web 用户归属由 Backend 验证。
+Web 数据库 Session 与 Python Session 通过会话 ID 对应。Web 使用 UUID 字符串，Worker 归一化后保存日志。CLI 使用本地生成的会话 ID。CLI 的 Python Session.user_id 默认为 local；Web Worker 从认领结果注入真实用户 ID，Web 资源访问仍由 Backend 验证。
 
 ## 表关系
 
@@ -27,6 +28,8 @@ erDiagram
     workspaces ||--o{ sessions : groups
     model_configs ||--o{ sessions : selects
     sessions ||--o{ runs : contains
+    sessions ||--o{ session_plans : plans
+    runs ||--o{ session_plans : generates_or_executes
     workspace_snapshots o|--o{ sessions : current
     workspace_snapshots o|--o{ runs : input_or_result
     runs ||--o{ tool_approvals : requests
@@ -35,7 +38,7 @@ erDiagram
     users o|--o{ tool_approvals : decides
 ```
 
-数据库共有九张业务表。另有 Flyway 自动维护的迁移历史表。以下字段按 [V1–V6 迁移](../../backend/src/main/resources/db/migration/) 整理，SQL 是约束与默认值的核对依据。表中“必填”表示 SQL NOT NULL，主键也必填。
+数据库共有十张业务表。另有 Flyway 自动维护的迁移历史表。以下字段按 [V1–V7 迁移](../../backend/src/main/resources/db/migration/) 整理，SQL 是约束与默认值的核对依据。表中“必填”表示 SQL NOT NULL，主键也必填。
 
 ### users
 
@@ -120,6 +123,9 @@ Web 账号、权限与额度。
 | session_id | VARCHAR(36) NOT NULL REFERENCES sessions(id) | 所属会话 |
 | user_id | VARCHAR(36) NOT NULL REFERENCES users(id) | 所属用户 |
 | kind | VARCHAR(16) NOT NULL DEFAULT 'task' | task / compact |
+| mode | VARCHAR(16) NOT NULL DEFAULT 'execute'，CHECK | plan / execute，V7 加入 |
+| confirmed_plan | JSONB | 确认执行的 plan_id 与 version，V7 加入 |
+| input_base_snapshot_id | VARCHAR(36) REFERENCES workspace_snapshots(id) | 提交时会话成功版本，用于计划有效性检查，可为空；V7 加入 |
 | task | TEXT NOT NULL DEFAULT '' | 用户任务或压缩 focus |
 | status | VARCHAR(24) NOT NULL | 状态值由应用控制 |
 | stop_reason | VARCHAR(64) | 终止原因 |
@@ -146,6 +152,24 @@ Web 账号、权限与额度。
 | started_at | TIMESTAMPTZ | 开始时间 |
 | finished_at | TIMESTAMPTZ | 结算时间 |
 | result_snapshot_id | VARCHAR(36) REFERENCES workspace_snapshots(id) | 本轮结果文件版本，V5 加入 |
+
+### session_plans
+
+Web 可审阅的计划投影。Backend 保存已认证的确认与拒绝意图，Runtime 的执行依据仍由 Journal 保存；这张表不能替代私有依赖验证。
+
+| 字段 | SQL 定义 | 含义 |
+| --- | --- | --- |
+| session_id | VARCHAR(36) NOT NULL REFERENCES sessions(id) | 所属会话，与计划 ID 和版本组成主键 |
+| plan_id | VARCHAR(128) NOT NULL | 计划 ID |
+| version | INTEGER NOT NULL CHECK (> 0) | 版本号 |
+| source_run_id | VARCHAR(36) NOT NULL REFERENCES runs(id) | 生成该版本的 Plan Run |
+| text | TEXT NOT NULL | 用户审阅的正文 |
+| status | VARCHAR(16) NOT NULL，CHECK | pending / approved / rejected / invalidated |
+| reason | TEXT | 拒绝或失效原因 |
+| execution_run_id | VARCHAR(36) REFERENCES runs(id) | 已绑定的执行任务，失败或取消后仍保留 |
+| created_at | TIMESTAMPTZ NOT NULL DEFAULT now() | 版本投影创建时间 |
+
+确认接口在同一事务中创建 Execute Run 并绑定版本；Worker 再根据私有 Journal 校验后消费。没有私有证据时任务失败，不从投影恢复授权。Plan 输入不会推进 sessions.current_snapshot_id，确认时 runs.snapshot_id 复用源 Plan 的确切快照。
 
 ### tool_approvals
 
@@ -201,6 +225,9 @@ Web 账号、权限与额度。
 | run_events PRIMARY KEY(run_id, seq) | 一个 Run 的公开事件连续定位 |
 | run_events UNIQUE(run_id, source_id) | 重复 Worker 或后端事件去重 |
 | workspaces_personal_owner 部分唯一索引 | 每个用户一个未归档个人 workspace |
+| session_plans PRIMARY KEY(session_id, plan_id, version) | 同会话计划版本唯一 |
+| session_plan_execution 部分唯一索引 | 一个执行任务最多绑定一个计划版本 |
+| idx_session_plans_latest | 按会话读取最新计划 |
 | idx_sessions_user | 用户会话按更新时间查询 |
 | idx_runs_session、idx_runs_user_time、idx_runs_status | 会话历史、用户用量和活动状态查询 |
 
@@ -253,7 +280,7 @@ Journal schema_version=1，type 可为 started、messages、prune、compact、fi
 
 plan 记录保存一份完整 PlanVersion：计划 ID／版本、正文、生成 Run、所有者、上下文修订与摘要、指令／运行配置／权限摘要、读取依赖、状态、失效原因和执行 Run ID。Session.run_sequence 按 started 记录递增，Session.plans 按同一计划版本的最后一条记录重建。状态变化继续追加，不删除旧正文或旧版本。
 
-计划确认在同一会话锁内追加 approved 和 execution_run_id，然后开始新 Execute Run；该版本从此不能再次消费，即使随后崩溃。没有对应的新数据库表，也不能将 tool_approvals 当作计划确认表。新版读取旧日志无需改写；旧代码不认识 plan 记录，回退需使用匹配代码和日志备份。
+计划确认在同一会话锁内追加 approved 和 execution_run_id，然后开始新 Execute Run；该版本从此不能再次消费，即使随后崩溃。Web 的 session_plans 另存公开投影与宿主决定，不能将 tool_approvals 当作计划确认表。新版读取旧日志无需改写；旧代码不认识 plan 记录，回退需使用匹配代码和日志备份。
 
 Receipt 为 {"schema_version":1,"attempt_id":"...","result":{...}}，先写临时文件、fsync、原子替换并同步目录。它承担结果重发。sandbox.json 保存已知沙箱标识，失联时用于清理。owner.lock 和会话 flock 分别限制同 Run 及同 Session 的并发写入。
 
@@ -271,7 +298,9 @@ Redis 缓存恢复以 PostgreSQL 为准，刷新令牌丢失需要重新登录�
 
 ## 迁移与回退
 
-Flyway 启动时按 V1–V6 顺序升级数据库。V2 加项目归档，V3 加 token_version 和额外禁用模型，V4 加个人 workspace，V5 加会话/结果快照并从历史成功输入补初值，V6 加自动审批。V5 初值来自历史输入快照，升级后应核对实际产物与会话文件。
+Flyway 启动时按 V1–V7 顺序升级数据库。V2 加项目归档，V3 加 token_version 和额外禁用模型，V4 加个人 workspace，V5 加会话/结果快照并从历史成功输入补初值，V6 加自动审批。V7 加 Run 模式、确认引用、文件基础版本和 session_plans；历史 Run 默认 execute，不为旧任务补造计划证据。V5 初值来自历史输入快照，升级后应核对实际产物与会话文件。
+
+升级 V7 时需使用匹配的 Backend、Worker 和前端。Backend 启动自动执行迁移；部署前备份数据库和私有日志，排空旧活动任务。此迁移只新增字段及表，不改写历史会话消息。
 
 旧 Python 数据由 [migrate_runtime.py](../../deploy/migrate_runtime.py)离线转换。停止任务入口并排空活动执行后，把包含 sessions/ 与 runs/ 的根目录复制到新目标；源目录保留。脚本给旧 Journal/Receipt 加版本 1，校验转换，并保留不完整日志尾以供常规恢复。
 

@@ -94,6 +94,7 @@ class JournalRepository:
     def apply(session, record):
         kind = record["type"]
         if kind == "started":
+            session.last_mode = record.get("mode", "execute")
             session.run_sequence += 1
             session.model = record["model"]
             session.interrupted = True

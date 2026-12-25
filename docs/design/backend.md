@@ -79,7 +79,7 @@ flowchart LR
 
 用户接口通过访问令牌授权；内部执行接口校验 `X-Worker-Token`，需要部署在可信网络。后端本身无需访问模型和沙箱地址，这些连接由任务执行进程承担。
 
-部署关系见[系统总览](overview.md)，配置及启动步骤见[使用指南](../usage.md)。数据库版本由 V1–V6 迁移定义；部署时应核对实际迁移结果。备份需同时包含数据库和文件存储。
+部署关系见[系统总览](overview.md)，配置及启动步骤见[使用指南](../usage.md)。数据库版本由 V1–V7 迁移定义；部署时应核对实际迁移结果。备份需同时包含数据库和文件存储。
 
 ### 代码阅读索引
 
@@ -87,6 +87,7 @@ flowchart LR
 | --- | --- |
 | 身份与授权 | [Auth](../../backend/src/main/java/com/omniassistant/Auth.java)、[Security](../../backend/src/main/java/com/omniassistant/Security.java) |
 | 会话与用户操作接口 | [WorkApi](../../backend/src/main/java/com/omniassistant/WorkApi.java) |
+| 计划投影与有效性 | [Plans](../../backend/src/main/java/com/omniassistant/Plans.java) |
 | 任务状态和结算 | [Runs](../../backend/src/main/java/com/omniassistant/Runs.java) |
 | 消息交接 | [Messaging](../../backend/src/main/java/com/omniassistant/Messaging.java) |
 | 文件与版本 | [FilesApi](../../backend/src/main/java/com/omniassistant/FilesApi.java)、[FileVersions](../../backend/src/main/java/com/omniassistant/FileVersions.java) |
@@ -171,7 +172,17 @@ stateDiagram-v2
 4. 新快照保存到任务结果及会话当前版本。文件校验失败可以将 Runtime 报告的完成改为失败；未推进时保留原会话版本。
 5. 保存用量、文本、错误、产物清单和上下文用量快照，关闭剩余审批，发出任务结束事件。
 
-### 4.4 异常与恢复
+### 4.4 模式与计划确认
+
+提交接口接收 plan 或 execute，默认 execute；模式和配置一起固定在 Run 上。Plan 完成时不导出产物、不推进会话成功文件版本，只保存公开计划投影。完整读取依赖留在 Worker 私有 Journal 中。
+
+会话详情返回最新计划的正文、版本、状态和执行关联。确认与拒绝接口均校验用户归属并锁定会话。确认只接受最新 pending 版本，复查会话文件基础版本及当前运行配置，使用规划时的确切输入创建新 Execute Run，同时记录 execution_run_id。相同确认请求键返回原任务；换键重复确认返回 409。普通提交不能伪造 confirmed_plan。
+
+Backend 的确认表示已接收执行意图，Worker 仍需核验 Journal 证据、所有者、输入、配置和权限。私有证据缺失或失效时停止任务。执行取消、失败或中断后，公开计划失效，原执行关联保留。工具审批独立处理，账号自动审批不确认计划。
+
+重新规划可继承上一规划版本的输入与附件，前提是会话成功版本未变化。新计划或手动压缩使旧待确认版本失效。配置或基础文件版本变化也会持久化失效状态，即使配置改回原值，也需生成新计划。
+
+### 4.5 异常与恢复
 
 | 故障 | 当前处理与边界 |
 | --- | --- |
@@ -205,7 +216,7 @@ stateDiagram-v2
 
 用户、项目、会话、任务、审批、公开事件和待投递记录存入 PostgreSQL；刷新令牌与实时缓存位于 Redis；文件内容位于共享快照与产物存储。字段和迁移集中在[数据模型](data-model.md)。
 
-任务及待投递记录同事务保存，文件操作不能全部纳入数据库事务。输入快照固定本次版本，成功结算后才更新会话版本；异常处理见第 4.4 节。
+任务及待投递记录同事务保存，文件操作不能全部纳入数据库事务。输入快照固定本次版本，成功结算后才更新会话版本；异常处理见第 4.5 节。
 
 每日额度按 UTC 日界统计已结算任务的输入、输出 token，在提交时检查；达到额度返回 429。多个会话并发时可能超过额度，目前不预占 token。
 
@@ -237,6 +248,8 @@ stateDiagram-v2
 | 结果先到、事件后到或重复到达 | 事件补齐后只结算一次，不重复推进文件版本 |
 | 审批拒绝、取消或导出失败 | 保留最近成功文件版本，不将未核验文件作为下一轮输入 |
 | 清空 Redis 事件缓存后重连 | 可从数据库恢复已保存的公开事件 |
+| 计划确认重试、跨账号访问及取消 | 不重复创建任务，不泄露其他用户计划，取消后同版本不可再执行 |
+| 规划已有文件版本后确认 | 复用确切规划输入，不因重复合并快照误判失效 |
 
 现有验证入口为 [test_service_stack.py](../../tests/test_service_stack.py)，集成运行方式见[系统总览](overview.md#验证入口)。当前没有经压测确认的吞吐量或延迟承诺。
 
