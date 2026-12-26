@@ -604,7 +604,7 @@ stateDiagram-v2
 
 Plan 只开放 read_file、search_code 和 ExitPlanMode 控制工具。ToolExecutor 阻止其他模型工具；PlanningWorkspace 拒绝写入及命令，包括测试和所谓“只读命令”。宿主日志、沙箱输入准备、适配器固定枚举及清理照常运行。
 
-ExitPlanMode 在批次提交后冻结计划版本和读取证据，再显示给用户。计划正文、输入指纹、目录清单、存在性、指令、配置、权限及上下文摘要由 PlanService 保存。没有读取证据、读取失败或枚举不完整的版本直接失效，不请求批准。证据每类最多 4096 项，单文件复核上限 16 MiB，核验受 tool_timeout_s 限制。
+ExitPlanMode 在批次提交后冻结计划版本和读取证据，再显示给用户。计划正文、输入指纹、目录清单、存在性、指令、配置、权限及上下文摘要由 PlanService 保存。没有读取证据、读取失败或枚举不完整的版本标记为 invalidated，但仍展示正文与原因，允许讨论、反馈及取消。选择批准也不能执行该版本，需缩小搜索范围或读取明确文件后生成新版本。搜索结果区分枚举截断与匹配条数截断；枚举截断返回范围和缩小 search_code.path 的提示。证据每类最多 4096 项，单文件复核上限 16 MiB，核验受 tool_timeout_s 限制。
 
 CLI 提供三种决定：
 
@@ -612,7 +612,7 @@ CLI 提供三种决定：
 - revise：拒绝当前版本，将反馈加入会话，保持 Plan，后续提交生成递增版本。
 - cancel：结束当前 Run，保持只读状态，不授予执行权限。
 
-只接受 PlanReviewDecision，bool 或其他真值不能当作批准。审阅使用宿主审批期限，默认 300 秒；超时、回调失败和非法响应分别返回 plan_review_timeout、plan_review_unavailable、plan_review_invalid。非交互终端没有审阅能力时取消，不自动批准。
+只接受 PlanReviewDecision，bool 或其他真值不能当作批准。审阅通过独立的 plan_review_timeout_s 控制，Runtime 默认 300 秒，CLI 传入 None 不设置期限；工具审批仍使用原有期限。超时、回调失败和非法响应分别返回 plan_review_timeout、plan_review_unavailable、plan_review_invalid。非交互终端没有审阅能力时取消，不自动批准。
 
 批准后首次文件写入或命令前，ConfirmedPlanWorkspace 再核验依赖。之后沿用工具审批及文件指纹规则，避免把本次任务自己的修改当作外部输入变化。计划确认不证明每个模型动作都符合正文，也不能锁住整个文件系统。
 
@@ -628,7 +628,9 @@ Journal 的 mode_changed 保存 ModeState；计划记录保存版本、状态、
 
 模型提交 ExitPlanMode 后，CLI 显示确切版本与正文，选择 a 批准、r 输入反馈、c 取消。批准后本次 Run 直接继续，下一次普通提问也沿用 execute。若模型直接返回规划文字而未调用控制工具，则结束只读 Run，保存 pending 计划，不自动执行。
 
-兼容命令继续保留：/plan 查看版本，/revise-plan 修改正文并生成新版本，/reject-plan 拒绝版本，/approve-plan PLAN_ID VERSION 明确确认后创建独立 Execute Run。该兼容路径同样核验依赖，不能重复消费版本；不会自动重放旧工具。
+交互命令：执行模式下输入 /plan 立即进入只读规划，不调用模型；规划模式下再次输入 /plan 查看当前计划，没有计划时提示输入任务。/plan PLAN_ID VERSION 始终只查看指定版本。输入 /exit-plan 切换为 execute，不提交模型任务、不自动执行计划；未执行或已失效的当前计划记录为 invalidated / user_exited_plan，保留正文，后续普通输入可作为新执行任务。切换只在会话空闲且可用时进行，并通过 mode_changed 持久化。
+
+兼容命令继续保留：/revise-plan 修改正文并生成新版本，/reject-plan 拒绝版本，/approve-plan PLAN_ID VERSION 明确确认后创建独立 Execute Run。该兼容路径同样核验依赖，不能重复消费版本；不会自动重放旧工具。
 
 实现入口：[工作流](../../src/omniassistant/runtime/plan_workflow.py)、[审阅契约](../../src/omniassistant/contracts/plan_review.py)、[PlanService](../../src/omniassistant/plans.py)、[阶段环境](../../src/omniassistant/services/workspace/phased.py)。验证见 [工作流测试](../../tests/test_plan_workflow.py)、[版本确认测试](../../tests/test_plan_confirmation.py)和[只读测试](../../tests/test_plan_mode.py)。
 
@@ -684,7 +686,7 @@ Plan 在选定环境外套 ReadOnlyWorkspace，执行约束见第 8.3.6 节；�
 
 LocalWorkspace 管理本地文件与进程；EvaluationWorkspace 组合本地文件访问和受限 Docker 命令；二者复用 ProcessRunner 收集输出、限制执行时间及清理进程组。Agent env 保留 HTTP 适配、惰性创建与远程结果校验。
 
-本地直接修改文件、沙箱导出产物、评测收集 Git diff 的交付差异仍保留。当前完成离线回归及 HTTP／Docker 调用桩验证，真实 Docker、Agent env 和 Web 服务栈需在可用环境继续验收。
+本地直接修改文件、沙箱导出产物、评测收集 Git diff 的交付差异仍保留。已验证离线回归及 Backend、数据库、队列、Worker 和浏览器的服务栈链路，其中模型与 Agent env 使用 HTTP 测试替身；这不能替代真实模型、Agent env 和集群部署验收。真实 Docker 工作区命令验收使用下述独立入口。
 
 ##### 统一后的调用架构
 

@@ -45,6 +45,12 @@ class LocalWorkspace:
     async def read(self, path: str, limit: int) -> bytes:
         try:
             return read_bytes(self._target(path), limit)
+        except IsADirectoryError as error:
+            raise ToolError(
+                "not_regular",
+                "Path is a directory. Use search_code with this path "
+                "or read a specific file within it.",
+            ) from error
         except FileNotFoundError as error:
             raise ToolError("file_unavailable", "Workspace file is missing.") from error
 

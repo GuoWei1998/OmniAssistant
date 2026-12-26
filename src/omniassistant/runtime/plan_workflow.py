@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -190,20 +190,12 @@ class PlanWorkflow:
             return
         # Freeze the reviewed version only after every tool result has been committed.
         plan = await self.propose(arguments["plan"])
-        if plan.status != "pending":
-            self.message(
-                f"Plan cannot be approved: {plan.reason}. "
-                "Read the inputs again and submit a new plan."
-            )
-            self.planner = None
-            self.change("plan")
-            return
         self.change("plan", "awaiting_plan_approval")
         self.events.emit(
             "plan.review_requested", {"plan_id": plan.plan_id, "version": plan.version}
         )
         try:
-            async with asyncio.timeout(self.engine.approval_timeout_s):
+            async with asyncio.timeout(self.engine.plan_review_timeout_s):
                 decision = await self.engine.plan_reviewer.review(
                     PlanReviewRequest(plan, self.run_id)
                 )
@@ -229,9 +221,20 @@ class PlanWorkflow:
         if decision.action == "cancel":
             raise asyncio.CancelledError
         if decision.action == "revise":
-            PlanService.reject(self.session, self.journal, plan.ref)
+            PlanService.save(
+                self.session, self.journal, replace(plan, status="rejected", reason="user_rejected")
+            )
             self.message(
                 "Plan was not approved. Continue planning. User feedback: " + decision.feedback
+            )
+            self.planner = None
+            self.change("plan")
+            return
+        if plan.status != "pending":
+            self.message(
+                f"Execution blocked: {plan.reason}. The plan was displayed for discussion only. "
+                "Narrow search_code.path to relevant source directories or read named files; "
+                "do not repeat a repository-wide search. Submit a new version for review."
             )
             self.planner = None
             self.change("plan")

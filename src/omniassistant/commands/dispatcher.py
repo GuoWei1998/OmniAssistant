@@ -17,6 +17,7 @@ Action = Literal[
     "config",
     "permissions",
     "plan",
+    "exit-plan",
     "revise-plan",
     "reject-plan",
 ]
@@ -31,6 +32,7 @@ COMMANDS: dict[str, Action] = {
     "/config": "config",
     "/permissions": "permissions",
     "/plan": "plan",
+    "/exit-plan": "exit-plan",
     "/revise-plan": "revise-plan",
     "/reject-plan": "reject-plan",
 }

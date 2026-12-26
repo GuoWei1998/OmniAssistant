@@ -53,6 +53,7 @@ def setup(
         include_global_instructions=False,
         observer=events.append,
         approval_timeout_s=timeout,
+        plan_review_timeout_s=timeout,
     )
     return (
         engine,
@@ -386,3 +387,134 @@ def test_search_skips_large_files_but_revalidates_exclusions(tmp_path):
         assert await verify_inputs(workspace._workspace, evidence) == "input_exclusion_changed"
 
     asyncio.run(scenario())
+
+
+def test_manual_exit_abandons_plan_and_allows_new_execute_input(tmp_path):
+    parts = setup(tmp_path, [read(), response(text="Pending plan"), response(text="new task")], [])
+    result = run(parts)
+    engine, session, provider, _, _, _ = parts
+    assert result.plan_status == "pending"
+    engine.set_mode(session, "execute")
+    old = engine.get_plan(session)
+    assert old.status == "invalidated" and old.reason == "user_exited_plan"
+    assert old.execution_run_id is None
+    result = asyncio.run(engine.submit(session, TaskIntent("An independent question", RunConfig())))
+    assert result.status == "completed", result.error
+    assert provider.requests[-1].messages[-1].content == "An independent question"
+    assert not (tmp_path / "result.txt").exists()
+
+
+def test_cli_plan_command_toggles_and_restores_without_model(tmp_path, monkeypatch, capsys):
+    from omniassistant.entrypoints import cli
+
+    class Provider(FakeProvider):
+        async def aclose(self):
+            pass
+
+    provider = Provider()
+    monkeypatch.setattr(cli, "DeepSeekProvider", lambda *a, **kw: provider)
+    monkeypatch.setenv("OMNIASSISTANT_API_KEY", "fixture")
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    commands = iter(["/plan", "/plan", "/exit-plan", "/status", "/exit"])
+
+    async def readline(prompt):
+        return next(commands)
+
+    monkeypatch.setattr(cli, "read_line", readline)
+    args = cli.parser().parse_args(
+        [
+            "--execution",
+            "local",
+            "--workspace",
+            str(tmp_path),
+            "--env-file",
+            str(tmp_path / "missing"),
+        ]
+    )
+    assert asyncio.run(cli.run_cli(args)) == 0
+    text = capsys.readouterr().err
+    assert "Plan mode enabled" in text and "No plan yet" in text
+    assert '"next_mode": "execute"' in text and not provider.requests
+    restored = JournalRepository(tmp_path / ".omniassistant/sessions").load(tmp_path, "last")
+    assert restored.control_state.mode == "execute" and restored.run_sequence == 0
+
+
+def test_exit_plan_rejects_arguments():
+    from omniassistant.commands.dispatcher import dispatch
+
+    with pytest.raises(ValueError, match="takes no arguments"):
+        dispatch("/exit-plan execute now", RunConfig())
+
+
+def test_incomplete_plan_is_reviewable_but_cannot_authorize_execution(tmp_path):
+    from omniassistant.services.workspace.local import LocalWorkspace
+
+    class Truncated(LocalWorkspace):
+        async def files(self, path):
+            names, _ = await super().files(path)
+            return names, True
+
+    parts = setup(
+        tmp_path,
+        [
+            response(call("search_code", {"pattern": "original"})),
+            exit_plan(),
+            response(text="Need a narrower scope"),
+        ],
+        [PlanReviewDecision("approve")],
+    )
+    parts[0].execution_factory = lambda session, events: Truncated(tmp_path)
+    result = run(parts)
+    assert result.status == "completed", result.error
+    assert len(parts[3]) == 1
+    assert parts[3][0].plan.reason == "input_listing_incomplete"
+    assert parts[3][0].plan.execution_run_id is None
+    assert parts[1].control_state.mode == "plan"
+    assert not (tmp_path / "result.txt").exists()
+    messages = [m.content for m in parts[2].requests[-1].messages]
+    assert any("Execution blocked" in text for text in messages)
+    assert any("enumeration_incomplete" in text for text in messages)
+
+
+def test_cli_plan_review_has_no_tool_approval_deadline(tmp_path, monkeypatch):
+    from test_plan_confirmation import setup_plan
+
+    from omniassistant.contracts.plan_review import PlanReviewRequest
+    from omniassistant.entrypoints import cli
+
+    engine, session, _, _, _ = setup_plan(tmp_path)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+
+    async def read_line(prompt):
+        await asyncio.sleep(0.03)
+        return "a"
+
+    monkeypatch.setattr(cli, "read_line", read_line)
+    decision = asyncio.run(
+        cli.TerminalPlanReview().review(PlanReviewRequest(engine.get_plan(session), "review-only"))
+    )
+    assert decision.action == "approve"
+
+
+def test_read_directory_returns_clear_tool_error(tmp_path):
+    from omniassistant.errors import ToolError
+    from omniassistant.services.workspace.local import LocalWorkspace
+
+    with pytest.raises(ToolError, match="directory.*search_code") as error:
+        asyncio.run(LocalWorkspace(tmp_path).read(".", 1024))
+    assert error.value.code == "not_regular"
+
+
+def test_unlimited_review_is_independent_of_tool_approval_timeout(tmp_path):
+    parts = setup(tmp_path, [read(), exit_plan(), response(text="done")], [], timeout=0.01)
+    engine = parts[0]
+    engine.plan_review_timeout_s = None  # CLI wiring; tool approval remains 0.01 seconds.
+
+    async def review(request):
+        await asyncio.sleep(0.04)
+        return PlanReviewDecision("approve")
+
+    engine.plan_reviewer = SimpleNamespace(review=review)
+    result = run(parts)
+    assert result.status == "completed", result.error
+    assert engine.approval_timeout_s == 0.01

@@ -78,3 +78,23 @@ def test_cancelled_confirmed_run_is_persisted_as_invalidated(tmp_path):
     plan = engine.get_plan(restored)
     assert plan.status == "invalidated" and plan.execution_run_id
     assert not (tmp_path / "new.txt").exists()
+
+
+def test_plan_display_omits_private_dependencies(tmp_path, capsys):
+    from dataclasses import replace
+
+    from omniassistant.entrypoints.cli import show_plan
+
+    engine, session, _, _, _ = setup_plan(tmp_path)
+    plan = replace(
+        engine.get_plan(session), status="invalidated", reason="input_listing_incomplete"
+    )
+    show_plan(plan)
+    output = capsys.readouterr().err
+    assert plan.text in output and plan.plan_id in output and "文件列表不完整" in output
+    assert "context_digest" not in output and "input.txt" not in output
+    assert plan.inputs.workspace not in output
+    show_plan(plan, as_json=True)
+    visible = json.loads(capsys.readouterr().err)
+    assert visible["text"] == plan.text
+    assert set(visible) == {"plan_id", "version", "status", "reason", "text", "execution_run_id"}

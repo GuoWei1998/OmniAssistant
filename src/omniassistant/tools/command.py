@@ -10,7 +10,13 @@ class ExecuteCommand(Tool):
     requires_approval = True
     schema = ToolSchema(
         "execute_command",
-        "Run an argv list without an implicit shell, after approval. "
+        "Request execution of an argv list, subject to host permissions and approval. "
+        "Use for tests, environment checks, or public HTTP requests via installed clients/Python "
+        "where network policy permits. Submit the tool request to obtain host approval; "
+        "an extra chat confirmation is unnecessary for actions within the user request. "
+        "Use bounded output and client timeouts. Inspect exit_code/stdout/stderr for evidence; "
+        "tool availability does not guarantee installed executables or network access. "
+        "No implicit shell. "
         "No interactive input or persistent background jobs. cwd is workspace-relative.",
         parameters(
             {

@@ -122,6 +122,19 @@ class SearchCode(Tool):
         root = execution.normalize_path(arguments.get("path", "."), allow_root=True)
         paths, truncated = await execution.files(root)
         matches = []
+        enumeration_incomplete = truncated
+
+        def result(incomplete):
+            data = {"matches": matches}
+            if enumeration_incomplete:
+                data.update(
+                    search_scope=root,
+                    enumeration_incomplete=True,
+                    message="File enumeration was truncated. Search a narrower source directory "
+                    "using search_code.path; results do not cover the whole requested scope.",
+                )
+            return ToolOutput(data, truncated=incomplete)
+
         for path in paths:
             try:
                 data = await getattr(execution, "search_read", execution.read)(
@@ -144,7 +157,7 @@ class SearchCode(Tool):
             for number, line in enumerate(lines, 1):
                 if arguments["pattern"] in line:
                     if len(matches) == arguments.get("max_results", 100):
-                        return ToolOutput({"matches": matches}, truncated=True)
+                        return result(True)
                     matches.append({"path": path, "line": number, "text": line[:2000]})
                     truncated |= len(line) > 2000
-        return ToolOutput({"matches": matches}, truncated=truncated)
+        return result(truncated)

@@ -1,6 +1,7 @@
 """Build request snapshots without silently discarding conversation history."""
 
 import copy
+import json
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -31,19 +32,27 @@ class ContextManager:
         self.mode = mode
         self.plan_controls = False
 
-    def prompt(self) -> str:
-        return compose_prompt(
+    def prompt(self, tools=()) -> str:
+        base = compose_prompt(
             self.workspace, self.environment, mode=self.mode, plan_controls=self.plan_controls
         )
+        capabilities = {
+            "mode": self.mode,
+            "environment": self.environment,
+            "available_tools": [tool.name for tool in tools],
+            "network": "isolated" if self.environment == "evaluation" else "unverified",
+            "authorization": "host permission checks and required approvals still apply",
+        }
+        return base + "\nCurrent host capabilities (for this request): " + json.dumps(capabilities)
 
     def request(self, history, tools, config):
-        system = Message("system", self.prompt() + "\n" + (self.session.instructions or ""))
+        system = Message("system", self.prompt(tools) + "\n" + (self.session.instructions or ""))
         return ModelRequest(config.model, (system, *history), tools, config.max_output_tokens)
 
     def report(self, history, tools, config):
         budget = Budget.for_request(self.context_window, config)
         parts = {
-            "system": message_size(Message("system", self.prompt())),
+            "system": message_size(Message("system", self.prompt(tools))),
             "instructions": estimate(self.session.instructions) if self.session.instructions else 0,
             "tools": sum(estimate(asdict(tool)) for tool in tools),
             "summary": 0,

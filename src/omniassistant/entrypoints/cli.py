@@ -70,6 +70,12 @@ class TerminalPlanReview:
     async def review(self, request):
         plan = request.plan
         print(f"\nPlan: {plan.plan_id} v{plan.version}\n{plan.text}", file=sys.stderr)
+        if plan.status != "pending":
+            print(
+                f"Discussion only: execution blocked ({plan.reason}). "
+                "Choose revise to narrow the scope, or cancel.",
+                file=sys.stderr,
+            )
         if not sys.stdin.isatty():
             return PlanReviewDecision("cancel")
         try:
@@ -83,6 +89,12 @@ class TerminalPlanReview:
                 .lower()
             )
             if answer in ("a", "approve"):
+                if plan.status != "pending":
+                    return PlanReviewDecision(
+                        "revise",
+                        "Narrow the search scope and resolve "
+                        "input evidence errors before requesting execution.",
+                    )
                 return PlanReviewDecision("approve")
             if answer in ("r", "revise"):
                 return PlanReviewDecision("revise", await read_line("Feedback> "))
@@ -97,7 +109,8 @@ def show_progress(event: dict):
         print(f"[mode] {data['mode']} ({data['phase']})", file=sys.stderr)
     elif kind == "plan.proposed" and data.get("reason"):
         print(
-            f"[plan] Cannot confirm: {data['reason']}. Narrow the search and replan.",
+            f"[plan] Execution blocked: {data['reason']}; available for discussion. "
+            "For truncated searches, use search_code.path on a smaller source directory.",
             file=sys.stderr,
         )
     elif kind == "step.started":
@@ -116,6 +129,43 @@ def show_progress(event: dict):
         if "exit_code" in detail:
             summary = f"exit_code={detail['exit_code']}"
         print(f"[tool] {data['status']} {summary}", file=sys.stderr)
+
+
+def show_plan(plan, as_json=False):
+    """Display the reviewable plan, never its private dependency evidence."""
+    visible = {
+        key: getattr(plan, key)
+        for key in (
+            "plan_id",
+            "version",
+            "status",
+            "reason",
+            "text",
+            "execution_run_id",
+        )
+    }
+    if as_json:
+        print(json.dumps(visible, ensure_ascii=False, indent=2), file=sys.stderr)
+        return
+    states = {
+        "pending": "待确认",
+        "approved": "已确认",
+        "rejected": "已拒绝",
+        "invalidated": "不可执行",
+    }
+    print(f"Plan: {plan.plan_id} v{plan.version} [{states[plan.status]}]", file=sys.stderr)
+    if plan.reason:
+        reasons = {
+            "input_listing_incomplete": (
+                "搜索范围过大，文件列表不完整；可讨论，但执行前需缩小范围重新规划。"
+            ),
+            "input_unavailable": "部分输入无法核验；可讨论，但暂不能执行。",
+            "no_input_evidence": "没有可核验的文件输入；本计划仅供讨论。",
+            "user_exited_plan": "已手动退出规划，未执行此计划。",
+            "user_rejected": "你已拒绝此版本。",
+        }
+        print(reasons.get(plan.reason, f"原因：{plan.reason}"), file=sys.stderr)
+    print("\n" + plan.text, file=sys.stderr)
 
 
 def show_result(result: RunResult, as_json: bool):
@@ -210,6 +260,7 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         coding_tools(),
         TerminalApproval(),
         plan_reviewer=TerminalPlanReview(),
+        plan_review_timeout_s=None,
         observer=show_progress,
         execution_factory=execution_factory,
         permissions=PermissionService(host_rules=settings.permission_rules),
@@ -291,7 +342,35 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                             print(
                                 ", ".join([*COMMANDS, "/compact", "/approve-plan"]), file=sys.stderr
                             )
+                        case "exit-plan":
+                            runtime.set_mode(session, "execute")
+                            mode_override = None
+                            print(
+                                "Plan mode disabled. No plan was executed; "
+                                "next input uses execute mode.",
+                                file=sys.stderr,
+                            )
                         case "plan" | "revise-plan" | "reject-plan":
+                            if intent.name == "plan" and not intent.argument:
+                                if current_mode() != "plan":
+                                    runtime.set_mode(session, "plan")
+                                    mode_override = None
+                                    print(
+                                        "Plan mode enabled. Next input is read-only.",
+                                        file=sys.stderr,
+                                    )
+                                    if arguments.task:
+                                        return exit_code
+                                    continue
+                                if not session.plans:
+                                    print(
+                                        "Plan mode enabled. No plan yet; "
+                                        "enter a task to begin planning.",
+                                        file=sys.stderr,
+                                    )
+                                    if arguments.task:
+                                        return exit_code
+                                    continue
                             values = intent.argument.split(maxsplit=2)
                             ref = None
                             if values:
@@ -310,10 +389,7 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                                 if len(values) != 2:
                                     raise ValueError("Use /reject-plan PLAN_ID VERSION.")
                                 plan = runtime.reject_plan(session, ref)
-                            print(
-                                json.dumps(asdict(plan), ensure_ascii=False, indent=2),
-                                file=sys.stderr,
-                            )
+                            show_plan(plan, arguments.json)
                         case "config":
                             print(json.dumps(resolved.snapshot()), file=sys.stderr)
                         case "permissions":

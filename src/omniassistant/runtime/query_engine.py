@@ -57,6 +57,7 @@ class QueryEngine:
         permissions: PermissionService | None = None,
         approval_timeout_s: float = 300,
         plan_reviewer=None,
+        plan_review_timeout_s: float | None = 300,
     ):
         self.include_global_instructions = include_global_instructions
         self.run_directory = run_directory
@@ -69,6 +70,16 @@ class QueryEngine:
         self.approval = approval
         self.permissions = permissions if permissions is not None else PermissionService()
         self.approval_timeout_s = approval_timeout_s
+        if plan_review_timeout_s is not None:
+            import math
+
+            if (
+                type(plan_review_timeout_s) not in (int, float)
+                or not math.isfinite(plan_review_timeout_s)
+                or plan_review_timeout_s <= 0
+            ):
+                raise ValueError("Plan review timeout must be positive or None.")
+        self.plan_review_timeout_s = plan_review_timeout_s
         self.plan_reviewer = plan_reviewer
         self.observer = observer
         self.sink_factory = sink_factory
@@ -127,6 +138,26 @@ class QueryEngine:
             intent.permission_rules,
             confirmation=intent.plan,
         )
+
+    def set_mode(self, session, mode):
+        """Trusted idle-host action; leaving planning abandons its unexecuted grant."""
+        from omniassistant.contracts.modes import ModeState, validate_mode
+
+        validate_mode(mode)
+
+        def change(journal):
+            latest = PlanService.latest(session)
+            if (
+                mode == "execute"
+                and latest
+                and (latest.execution_run_id is None or latest.status == "invalidated")
+            ):
+                PlanService.invalidate(session, journal, latest, "user_exited_plan")
+            state = ModeState(mode, "planning" if mode == "plan" else "executing")
+            journal.change_mode(state)
+            return state
+
+        return self._review_plan(session, change)
 
     def get_plan(self, session, ref=None):
         plan = session.plans.get((ref.plan_id, ref.version)) if ref else PlanService.latest(session)
@@ -278,7 +309,8 @@ class QueryEngine:
             elif mode == "execute" and compact_focus is None:
                 pending = PlanService.latest(session)
                 if pending and (
-                    pending.execution_run_id is None or pending.status == "invalidated"
+                    (pending.execution_run_id is None or pending.status == "invalidated")
+                    and pending.reason != "user_exited_plan"
                 ):
                     raise PlanError(
                         "plan_confirmation_required",
