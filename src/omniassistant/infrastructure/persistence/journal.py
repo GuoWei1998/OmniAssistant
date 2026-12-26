@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from omniassistant.contracts.messages import Message, ToolCall, Usage
+from omniassistant.contracts.modes import ModeState
 from omniassistant.contracts.plans import decode_plan
 from omniassistant.errors import EventLogError
 from omniassistant.sessions.transcript import Session
@@ -108,6 +109,8 @@ class JournalRepository:
         elif kind == "finished":
             session.interrupted = False
             session.last_usage = Usage(**record["last_usage"])
+        elif kind == "mode_changed":
+            session.control_state = ModeState(**record["state"])
         elif kind == "plan":
             plan = decode_plan(record["plan"])
             session.plans[(plan.plan_id, plan.version)] = plan

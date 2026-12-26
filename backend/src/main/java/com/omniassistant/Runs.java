@@ -74,26 +74,20 @@ class Runs {
 
     @Transactional
     public Object submit(String user, String session, String kind, String key, JsonNode body) {
-        if (body.has("confirmed_plan")) throw Db.bad("Use the plan confirmation endpoint");
-        return submit(user,session,kind,key,body,null);
-    }
-
-    private Object submit(String user, String session, String kind, String key, JsonNode body, JsonNode confirmed) {
+        if (body.has("confirmed_plan")) throw Db.bad("Web plan confirmation is disabled");
+        if (body.has("mode") && (!body.get("mode").isTextual() || !"execute".equals(body.get("mode").asText())))
+            throw Db.bad("Web only supports execute mode");
         if (key.isBlank() || key.length() > 128) throw Db.bad("Invalid Idempotency-Key");
         var s = db.one("select * from sessions where id=? and user_id=? for update", session, user);
         String task = kind.equals("task") ? Db.text(body, "task", 64000) : body.path("focus").asText("");
         String snapshot = body.path("snapshot_id").asText("");
-        String mode = kind.equals("compact") ? "execute" : body.path("mode").asText("execute");
-        if (body.has("mode") && !body.get("mode").isTextual()) throw Db.bad("Invalid mode");
-        if (!Set.of("execute","plan").contains(mode)) throw Db.bad("Invalid mode");
+        String mode = "execute";
         List<String> paths = new ArrayList<>();
         var exports = body.get("export_paths");
         if (exports != null && !exports.isArray()) throw Db.bad("Invalid export_paths");
         if (exports != null) exports.forEach(n -> paths.add(n.asText()));
         FilesApi.paths(paths);
         var identity = new ArrayList<Object>(List.of(kind, task, snapshot, paths));
-        if (!mode.equals("execute")) identity.add(mode);
-        if (confirmed != null) identity.add(confirmed);
         String fingerprint = digest(db.encode(identity));
         var previous = db.rows(
             "select id,request_hash from runs where session_id=? and request_key=?",
@@ -116,16 +110,11 @@ class Runs {
                 .isEmpty()
         ) throw Db.conflict("Session unavailable");
         var latest = plans.latest(session);
-        if (confirmed == null && kind.equals("task") && mode.equals("execute") && latest != null &&
+        if (kind.equals("task") && latest != null &&
             (latest.get("execution_run_id")==null || "invalidated".equals(latest.get("status"))))
-            throw Db.conflict("Confirm the exact plan version, generate a new plan, or start a new conversation");
-        Object inherited=s.get("current_snapshot_id");
-        if (mode.equals("plan") && latest!=null &&
-            Objects.equals(latest.get("input_base_snapshot_id"),s.get("current_snapshot_id")))
-            inherited=latest.get("snapshot_id");
-        // Confirmation reuses the exact immutable planning input, not a newly merged copy.
+            throw Db.conflict("Web Plan mode is disabled for this conversation; start a new conversation");
         snapshot = versions.input((String)s.get("workspace_id"),
-            confirmed == null ? Objects.toString(inherited, "") : "", snapshot);
+            Objects.toString(s.get("current_snapshot_id"), ""), snapshot);
         var config = configuration.capture(db.one(
             "select * from model_configs where model_id=? and enabled", s.get("model_id")
         ));
@@ -160,9 +149,9 @@ class Runs {
             s.get("model_id"),
             db.encode(config),
             snapshot,
-            db.encode(paths),mode, confirmed == null ? null : db.encode(confirmed),s.get("current_snapshot_id")
+            db.encode(paths),mode, null,s.get("current_snapshot_id")
         );
-        if (mode.equals("plan") || kind.equals("compact")) plans.invalidateUnused(session,"context_changed");
+        if (kind.equals("compact")) plans.invalidateUnused(session,"context_changed");
         db.sql.update(
             "insert into outbox(id,run_id,topic,payload) values(?,?,'agent.run.dispatch',?::jsonb)",
             Db.id(),
@@ -176,45 +165,6 @@ class Runs {
             Map.of("text", task,"mode",mode)
         );
         return Map.of("run_id", id);
-    }
-
-    @Transactional
-    public Object confirmPlan(String user, String session, String planId, int version, String key) {
-        var s = db.one("select * from sessions where id=? and user_id=? for update",session,user);
-        var ref = db.parse(db.encode(Map.of("plan_id",planId,"version",version)));
-        var repeated = db.rows("select id,confirmed_plan from runs where session_id=? and request_key=?",session,key);
-        if (!repeated.isEmpty()) {
-            if (!ref.equals(repeated.getFirst().get("confirmed_plan"))) throw Db.conflict("Idempotency key already used");
-            return Map.of("run_id",repeated.getFirst().get("id"));
-        }
-        var plan = plans.latest(session);
-        if (plan == null || !planId.equals(plan.get("plan_id")) || version!=((Number)plan.get("version")).intValue())
-            throw Db.conflict("Review the latest plan version");
-        var visible = plans.view(s);
-        if ("pending".equals(plan.get("status")) && "invalidated".equals(visible.get("status")))
-            return new Plans.Conflict("Plan inputs or configuration changed; generate a new plan");
-        if (!"pending".equals(visible.get("status")) || plan.get("execution_run_id")!=null)
-            throw Db.conflict("Plan is no longer pending; generate a new plan");
-        var body = db.parse(db.encode(Map.of("task","确认计划 v" + version + " 并执行",
-            "mode","execute","snapshot_id",Objects.toString(plan.get("snapshot_id"),""))));
-        var result = (Map<?,?>)submit(user,session,"task",key,body,ref);
-        db.sql.update("update session_plans set status='approved',execution_run_id=? where session_id=? and plan_id=? and version=?",
-            result.get("run_id"),session,planId,version);
-        return result;
-    }
-
-    @Transactional
-    public Object rejectPlan(String user,String session,String planId,int version) {
-        db.one("select id from sessions where id=? and user_id=? for update",session,user);
-        var plan=plans.latest(session);
-        if (plan==null || !planId.equals(plan.get("plan_id")) || version!=((Number)plan.get("version")).intValue())
-            throw Db.conflict("Review the latest plan version");
-        if ("rejected".equals(plan.get("status"))) return Map.of("status","rejected");
-        if (!"pending".equals(plan.get("status")) || plan.get("execution_run_id")!=null)
-            throw Db.conflict("Plan is no longer pending");
-        db.sql.update("update session_plans set status='rejected',reason='user_rejected' where session_id=? and plan_id=? and version=?",
-            session,planId,version);
-        return Map.of("status","rejected");
     }
 
     @Transactional

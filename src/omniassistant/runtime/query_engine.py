@@ -26,9 +26,11 @@ from omniassistant.events import EventSink, RunEvents
 from omniassistant.permissions.protocol import ApprovalHandler
 from omniassistant.permissions.service import PermissionService
 from omniassistant.plans import PlanError, PlanService
+from omniassistant.runtime.plan_workflow import PlanWorkflow
 from omniassistant.runtime.query_loop import query_loop
 from omniassistant.runtime.run_context import RunContext
 from omniassistant.services.api.model_gateway import ModelGateway
+from omniassistant.services.workspace.phased import PhasedWorkspace
 from omniassistant.services.workspace.plan_inputs import ConfirmedPlanWorkspace, PlanningWorkspace
 from omniassistant.sessions.service import SessionRepository, SessionWrite
 from omniassistant.sessions.transcript import Session
@@ -54,6 +56,7 @@ class QueryEngine:
         execution_factory: Callable[[Session, RunEvents], ExecutionWorkspace],
         permissions: PermissionService | None = None,
         approval_timeout_s: float = 300,
+        plan_reviewer=None,
     ):
         self.include_global_instructions = include_global_instructions
         self.run_directory = run_directory
@@ -66,6 +69,7 @@ class QueryEngine:
         self.approval = approval
         self.permissions = permissions if permissions is not None else PermissionService()
         self.approval_timeout_s = approval_timeout_s
+        self.plan_reviewer = plan_reviewer
         self.observer = observer
         self.sink_factory = sink_factory
         self.execution_factory = execution_factory
@@ -223,6 +227,7 @@ class QueryEngine:
         execution = None
         export_path = None
         run_started = False
+        workflow = None
         plan_inputs = None
         plan = None
         task_handle = asyncio.current_task()
@@ -280,8 +285,23 @@ class QueryEngine:
                         "This session has a plan. Confirm its exact version, "
                         "generate a new plan, or start a new session.",
                     )
+            if self.plan_reviewer is not None and compact_focus is None and confirmation is None:
+                execution = PhasedWorkspace(execution)
+                workflow = PlanWorkflow(
+                    self,
+                    session,
+                    journal,
+                    events,
+                    run_id,
+                    config,
+                    permission_rules,
+                    execution,
+                    mode,
+                )
+                mode = workflow.mode
             if mode == "plan":
-                execution = PlanningWorkspace(execution)
+                if workflow is None:
+                    execution = PlanningWorkspace(execution)
                 session.instructions = load_instructions(
                     session.workspace, self.include_global_instructions
                 )
@@ -308,9 +328,11 @@ class QueryEngine:
                     task_rules=permission_rules,
                     approval_timeout_s=self.approval_timeout_s,
                     mode=mode,
-                )
+                ),
+                workflow=workflow,
             )
             context = self.context(session, config, execution.label, mode=mode)
+            context.plan_controls = workflow is not None
             tools = tuple(
                 tool for tool in self.registry.schemas() if tool_available(mode, tool.name)
             )
@@ -322,6 +344,10 @@ class QueryEngine:
                 mode=mode,
             )
             run_started = True
+            if confirmation is not None and self.plan_reviewer is not None:
+                from omniassistant.contracts.modes import ModeState
+
+                journal.change_mode(ModeState("execute", "executing"))
             record = journal.record
 
             async def complete(request):
@@ -361,7 +387,13 @@ class QueryEngine:
                     session,
                     run_id,
                     execution,
+                    workflow=workflow,
                 )
+            if workflow:
+                mode = workflow.mode
+                context.mode = mode
+                if status == "completed":
+                    await workflow.complete(state.final_text)
             if (
                 execution is not None
                 and status == "completed"
@@ -377,7 +409,7 @@ class QueryEngine:
                         "sandbox_export", f"Could not export workspace files: {error}"
                     ) from error
                 export_path = str(exported) if exported else None
-            if mode == "plan" and status == "completed":
+            if workflow is None and mode == "plan" and status == "completed":
                 plan_inputs = await execution.checkpoint(config.tool_timeout_s)
         except PlanError as error:
             status, reason, error_message = "failed", error.code, str(error)
@@ -441,7 +473,14 @@ class QueryEngine:
                             plan = PlanService.invalidate(
                                 session, journal, current, f"execution_{status}"
                             )
-                    if status == "completed" and mode == "plan" and session.usable:
+                    if workflow is not None:
+                        plan = workflow.finalize(status)
+                    if (
+                        workflow is None
+                        and status == "completed"
+                        and mode == "plan"
+                        and session.usable
+                    ):
                         plan = PlanService.propose(
                             session,
                             journal,

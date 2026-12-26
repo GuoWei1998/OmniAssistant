@@ -124,7 +124,9 @@ class SearchCode(Tool):
         matches = []
         for path in paths:
             try:
-                data = await execution.read(path, context.max_file_bytes)
+                data = await getattr(execution, "search_read", execution.read)(
+                    path, context.max_file_bytes
+                )
                 lines = decode_text(data).splitlines()
             except ToolError as error:
                 if error.code not in {

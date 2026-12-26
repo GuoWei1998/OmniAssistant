@@ -29,9 +29,12 @@ class ContextManager:
         self.context_window = context_window
         self.environment = environment
         self.mode = mode
+        self.plan_controls = False
 
     def prompt(self) -> str:
-        return compose_prompt(self.workspace, self.environment, mode=self.mode)
+        return compose_prompt(
+            self.workspace, self.environment, mode=self.mode, plan_controls=self.plan_controls
+        )
 
     def request(self, history, tools, config):
         system = Message("system", self.prompt() + "\n" + (self.session.instructions or ""))

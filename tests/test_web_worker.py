@@ -176,3 +176,21 @@ def test_job_uses_guarded_workspace_and_publishes_changed_input(tmp_path, monkey
     assert len(uploads) == 2  # Initial upload, then the approved modification.
     for i in uploads:
         assert requests[i - 2] == ("POST", "backend.example", f"/internal/runs/{run}/control")
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {"mode": "plan"},
+        {"mode": "execute", "confirmed_plan": {"plan_id": "old", "version": 1}},
+    ],
+)
+def test_queued_web_plans_are_rejected_before_model_or_workspace_access(tmp_path, claim):
+    from types import SimpleNamespace
+
+    # Deliberately omit provider, settings and workspace: no execution is allowed.
+    job = Job(SimpleNamespace(private=tmp_path), "old-plan", "attempt")
+    result = asyncio.run(job.execute(claim))
+    assert result["status"] == "failed" and result["stop_reason"] == "web_plan_disabled"
+    assert result["steps"] == 0 and not result["artifacts"] and job.sandbox is None
+    assert not job.directory.exists()

@@ -87,7 +87,7 @@ flowchart LR
 | --- | --- |
 | 身份与授权 | [Auth](../../backend/src/main/java/com/omniassistant/Auth.java)、[Security](../../backend/src/main/java/com/omniassistant/Security.java) |
 | 会话与用户操作接口 | [WorkApi](../../backend/src/main/java/com/omniassistant/WorkApi.java) |
-| 计划投影与有效性 | [Plans](../../backend/src/main/java/com/omniassistant/Plans.java) |
+| 历史计划投影与有效性 | [Plans](../../backend/src/main/java/com/omniassistant/Plans.java) |
 | 任务状态和结算 | [Runs](../../backend/src/main/java/com/omniassistant/Runs.java) |
 | 消息交接 | [Messaging](../../backend/src/main/java/com/omniassistant/Messaging.java) |
 | 文件与版本 | [FilesApi](../../backend/src/main/java/com/omniassistant/FilesApi.java)、[FileVersions](../../backend/src/main/java/com/omniassistant/FileVersions.java) |
@@ -172,15 +172,11 @@ stateDiagram-v2
 4. 新快照保存到任务结果及会话当前版本。文件校验失败可以将 Runtime 报告的完成改为失败；未推进时保留原会话版本。
 5. 保存用量、文本、错误、产物清单和上下文用量快照，关闭剩余审批，发出任务结束事件。
 
-### 4.4 模式与计划确认
+### 4.4 Web 执行模式与历史计划
 
-提交接口接收 plan 或 execute，默认 execute；模式和配置一起固定在 Run 上。Plan 完成时不导出产物、不推进会话成功文件版本，只保存公开计划投影。完整读取依赖留在 Worker 私有 Journal 中。
+Web 新任务固定使用 execute。提交接口兼容省略 mode 或显式 execute，其他值返回 400；confirmed_plan 字段也返回 400。计划确认和拒绝接口不注册，访问返回 404。CLI 与直接调用 Runtime 的 Plan 能力由 Python 入口提供，不经过这些 Web 接口。
 
-会话详情返回最新计划的正文、版本、状态和执行关联。确认与拒绝接口均校验用户归属并锁定会话。确认只接受最新 pending 版本，复查会话文件基础版本及当前运行配置，使用规划时的确切输入创建新 Execute Run，同时记录 execution_run_id。相同确认请求键返回原任务；换键重复确认返回 409。普通提交不能伪造 confirmed_plan。
-
-Backend 的确认表示已接收执行意图，Worker 仍需核验 Journal 证据、所有者、输入、配置和权限。私有证据缺失或失效时停止任务。执行取消、失败或中断后，公开计划失效，原执行关联保留。工具审批独立处理，账号自动审批不确认计划。
-
-重新规划可继承上一规划版本的输入与附件，前提是会话成功版本未变化。新计划或手动压缩使旧待确认版本失效。配置或基础文件版本变化也会持久化失效状态，即使配置改回原值，也需生成新计划。
+保留 V7 表结构和历史计划记录，供历史读取与旧结果结算，不修改既有迁移。旧会话存在未执行或已失效计划时，普通任务返回 409 并要求新建对话，不将旧计划自动转为执行授权。Worker 对升级前排队的 Plan 或计划确认任务返回 failed / web_plan_disabled，不调用模型或创建沙箱。部署时需同时更新 Backend、Worker 和前端，并先停止或排空正在执行的旧任务。
 
 ### 4.5 异常与恢复
 
@@ -248,8 +244,8 @@ Backend 的确认表示已接收执行意图，Worker 仍需核验 Journal 证�
 | 结果先到、事件后到或重复到达 | 事件补齐后只结算一次，不重复推进文件版本 |
 | 审批拒绝、取消或导出失败 | 保留最近成功文件版本，不将未核验文件作为下一轮输入 |
 | 清空 Redis 事件缓存后重连 | 可从数据库恢复已保存的公开事件 |
-| 计划确认重试、跨账号访问及取消 | 不重复创建任务，不泄露其他用户计划，取消后同版本不可再执行 |
-| 规划已有文件版本后确认 | 复用确切规划输入，不因重复合并快照误判失效 |
+| Web 请求 Plan 或伪造计划确认 | 提交返回 400，旧确认及拒绝路径返回 404，不创建任务 |
+| 升级前排队的 Plan 任务 | Worker 明确失败，不调用模型、上传文件或执行工具 |
 
 现有验证入口为 [test_service_stack.py](../../tests/test_service_stack.py)，集成运行方式见[系统总览](overview.md#验证入口)。当前没有经压测确认的吞吐量或延迟承诺。
 

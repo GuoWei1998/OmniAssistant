@@ -155,21 +155,6 @@ class WorkApi {
         return runs.submit(p.getName(), id, action.equals("runs") ? "task" : "compact", key, b);
     }
 
-    @PostMapping("/sessions/{id}/plans/{plan}/{version}/confirm")
-    @ResponseStatus(HttpStatus.ACCEPTED)
-    Object confirmPlan(Principal p,@PathVariable String id,@PathVariable String plan,
-                       @PathVariable int version,@RequestHeader("Idempotency-Key") String key) {
-        var result = runs.confirmPlan(p.getName(),id,plan,version,key);
-        if (result instanceof Plans.Conflict conflict)
-            return ResponseEntity.status(409).body(new ApiResponses.Body("409",conflict.message(),null));
-        return result;
-    }
-
-    @PostMapping("/sessions/{id}/plans/{plan}/{version}/reject")
-    Object rejectPlan(Principal p,@PathVariable String id,@PathVariable String plan,@PathVariable int version) {
-        return runs.rejectPlan(p.getName(),id,plan,version);
-    }
-
     @GetMapping("/sessions/{id}/runs")
     Object history(Principal p, @PathVariable String id) {
         db.one("select id from sessions where id=? and user_id=?", id, p.getName());

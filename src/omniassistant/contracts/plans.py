@@ -32,12 +32,27 @@ class PlanInputs:
     listings: tuple[tuple[str, tuple[str, ...]], ...] = ()
     existence: tuple[tuple[str, bool], ...] = ()
     error: str | None = None
+    excluded: tuple[tuple[str, int, str], ...] = ()
 
     def __post_init__(self):
         if not is_digest(self.workspace) or (
             not self.reads and not self.listings and not self.existence and not self.error
         ):
             raise ValueError("Incomplete plan input evidence.")
+        if (
+            type(self.excluded) is not tuple
+            or len(self.excluded) > 4096
+            or any(
+                type(item) is not tuple
+                or len(item) != 3
+                or not isinstance(item[0], str)
+                or type(item[1]) is not int
+                or item[1] <= 0
+                or item[2] not in {"file_too_large", "path_denied", "not_regular"}
+                for item in self.excluded
+            )
+        ):
+            raise ValueError("Invalid search exclusion evidence.")
         for entries in (self.reads, self.listings, self.existence):
             if type(entries) is not tuple or len(entries) > 4096:
                 raise ValueError("Invalid plan input evidence.")
@@ -78,6 +93,7 @@ class PlanVersion:
     status: Literal["pending", "approved", "rejected", "invalidated"] = "pending"
     reason: str | None = None
     execution_run_id: str | None = None
+    execution_revision: int | None = None
 
     def __post_init__(self):
         PlanRef(self.plan_id, self.version)
@@ -102,6 +118,14 @@ class PlanVersion:
             or not self.owner_id
             or not isinstance(self.source_run_id, str)
             or not self.source_run_id
+            or (
+                self.execution_revision is not None
+                and (
+                    type(self.execution_revision) is not int
+                    or self.execution_revision < 1
+                    or self.execution_run_id is None
+                )
+            )
             or (self.status == "approved" and not self.execution_run_id)
             or (self.status in ("pending", "rejected") and self.execution_run_id is not None)
         ):
@@ -123,6 +147,7 @@ def decode_plan(raw: dict) -> PlanVersion:
                 listings=tuple((path, tuple(names)) for path, names in inputs["listings"]),
                 existence=tuple(tuple(pair) for pair in inputs["existence"]),
                 error=inputs["error"],
+                excluded=tuple(tuple(item) for item in inputs.get("excluded", [])),
             ),
         }
     )

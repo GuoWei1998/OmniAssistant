@@ -7,7 +7,6 @@ import org.springframework.stereotype.Component;
 /** Web owns authenticated decisions; Runtime retains private dependency validation. */
 @Component
 class Plans {
-    record Conflict(String message) {}
     final Db db;
     final RunConfiguration configuration;
 

@@ -106,7 +106,11 @@ class PlanService:
         reason = None
         if session.interrupted or not session.usable:
             reason = "session_interrupted"
-        elif plan.context_revision + int(executing) != session.run_sequence:
+        elif (
+            (plan.execution_revision or plan.context_revision + 1)
+            if executing
+            else plan.context_revision
+        ) != session.run_sequence:
             reason = "context_changed"
         elif not executing and plan.context_digest != digest([asdict(m) for m in session.history]):
             reason = "context_changed"
@@ -132,7 +136,17 @@ class PlanService:
 
     @classmethod
     async def claim(
-        cls, session, journal, ref, run_id, workspace, instructions, config, permissions
+        cls,
+        session,
+        journal,
+        ref,
+        run_id,
+        workspace,
+        instructions,
+        config,
+        permissions,
+        *,
+        same_run=False,
     ):
         plan = cls.select(session, ref)
         if plan.execution_run_id:
@@ -143,4 +157,13 @@ class PlanService:
             raise PlanError("plan_not_pending", f"Plan is {plan.status}; generate a new plan.")
         await cls.check(session, journal, plan, workspace, instructions, config, permissions)
         # One append binds approval and consumption. A crash cannot make this grant reusable.
-        return cls.save(session, journal, replace(plan, status="approved", execution_run_id=run_id))
+        return cls.save(
+            session,
+            journal,
+            replace(
+                plan,
+                status="approved",
+                execution_run_id=run_id,
+                execution_revision=session.run_sequence + int(not same_run),
+            ),
+        )

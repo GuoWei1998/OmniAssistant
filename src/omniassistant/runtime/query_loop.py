@@ -22,6 +22,7 @@ async def query_loop(
     session,
     run_id,
     execution,
+    workflow=None,
 ):
     status, reason = "failed", "internal_error"
     for step in range(1, config.max_steps + 1):
@@ -32,6 +33,10 @@ async def query_loop(
         step_reason = "internal_error"
         try:
             await asyncio.sleep(0)  # Deliver cancellation before starting a model request.
+            if workflow:
+                context.mode = workflow.mode
+                tools = workflow.schemas(executor.executor.registry)
+                executor.executor.mode = workflow.mode
             response = await context.complete_step(history, tools, config, complete, record, emit)
             if response.finish_reason == "length":
                 status, reason, step_status = "limited", "output_tokens", "limited"
@@ -63,6 +68,8 @@ async def query_loop(
             state.pending_batch = False
             if any(result.status == "cancelled" for result in results):
                 raise asyncio.CancelledError
+            if workflow:
+                await workflow.after_batch()
             step_status = "completed"
             step_reason = "tools_settled"
         except ContextLimitError:

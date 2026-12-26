@@ -56,6 +56,10 @@ class SessionWrite:
         session.history.extend(additions)
         return session.history
 
+    def change_mode(self, state):
+        self.record("mode_changed", state=asdict(state))
+        self.session.control_state = state
+
     def finish(self, run_id: str):
         self.record("finished", run_id=run_id, last_usage=asdict(self.session.last_usage))
 

@@ -19,7 +19,7 @@ from omniassistant.bootstrap import build_engine
 from omniassistant.config import Settings
 from omniassistant.configuration import ConfigService
 from omniassistant.contracts.plans import PlanRef
-from omniassistant.contracts.requests import CompactIntent, ConfirmPlanIntent, TaskIntent
+from omniassistant.contracts.requests import CompactIntent, TaskIntent
 from omniassistant.errors import ExecutionError
 from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.infrastructure.transport.worker_protocol import (
@@ -114,11 +114,24 @@ class Job:
                 self.offset = stream.tell()
 
     async def execute(self, claim):
+        mode = claim.get("mode", "execute")
+        confirmation = claim.get("confirmed_plan")
+        if mode != "execute" or confirmation:
+            return {
+                "status": "failed",
+                "stop_reason": "web_plan_disabled",
+                "steps": 0,
+                "usage": {},
+                "final_text": "",
+                "error": "Web Plan mode is disabled; start a new conversation.",
+                "artifacts": [],
+                "removed_paths": [],
+                "context_report": None,
+                "plan": None,
+            }
         resolved = ConfigService.for_worker(claim["config"], self.worker.settings)
         config = resolved.values
         compact = claim["kind"] == "compact"
-        mode = claim.get("mode", "execute")
-        confirmation = claim.get("confirmed_plan")
         sid = uuid_key(claim["session_id"])
         root = (
             self.worker.snapshots / uuid_key(claim["snapshot_id"])
@@ -204,8 +217,6 @@ class Job:
                     pass
             if compact:
                 intent = CompactIntent(claim["task"], config, self.run, resolved)
-            elif confirmation:
-                intent = ConfirmPlanIntent(PlanRef(**confirmation), config, self.run, resolved)
             else:
                 intent = TaskIntent(claim["task"], config, self.run, resolved, mode=mode)
             running = asyncio.create_task(execute(runtime, session, intent))

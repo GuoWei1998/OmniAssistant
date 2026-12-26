@@ -35,12 +35,7 @@ export type Run = {
   artifact_manifest?: { id: string; path: string }[];
 };
 export type Configuration = { schema_version: number; values: Record<string, string | number | boolean>; sources: Record<string,string> };
-export type Plan = {
-  plan_id: string; version: number; text: string;
-  status: "pending" | "approved" | "rejected" | "invalidated";
-  reason: string | null; source_run_id: string; execution_run_id: string | null;
-  configuration?: Configuration;
-};
+
 export type Row = { run_id: string; seq: number; kind: string; payload: Record<string, unknown> };
 export type View = "对话" | "项目" | "用量" | "管理";
 export const active = (s: string) => ["running", "queued", "waiting_approval"].includes(s);

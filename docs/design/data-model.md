@@ -5,8 +5,8 @@
 | 数据 | 权威写入方 | 存储 |
 | --- | --- | --- |
 | 用户、项目、Web Session、Run、审批、公开事件 | Java Backend | PostgreSQL |
-| 计划版本、读取依赖、确认状态及执行 Run 关联 | PlanService，经 SessionWrite 单写提交 | Session.plans 视图及同一 Journal 的 plan 记录；CLI 和 Web Worker 共用 |
-| Web 公开计划投影及已认证的决定 | Backend | PostgreSQL session_plans；不含私有读取证据 |
+| 计划版本、读取依赖、确认状态及执行 Run 关联 | PlanService，经 SessionWrite 单写提交 | Session.plans 视图及同一 Journal 的 plan 记录；CLI／Runtime 使用；Worker 保留历史日志兼容 |
+| 历史 Web 计划投影及决定 | Backend | PostgreSQL session_plans；不含私有读取证据 |
 | 有效模型历史、摘要和恢复标记 | Python SessionWrite | Session 对象及追加 Journal |
 | Run 当前步数和累计模型用量 | QueryEngine / QueryLoop | RunContext，结束时形成 RunResult |
 | RunView | StateStore reducer | 可重建的进程内状态 |
@@ -155,7 +155,7 @@ Web 账号、权限与额度。
 
 ### session_plans
 
-Web 可审阅的计划投影。Backend 保存已认证的确认与拒绝意图，Runtime 的执行依据仍由 Journal 保存；这张表不能替代私有依赖验证。
+历史 Web 计划投影及决定。关闭 Web Plan 后保留该表和历史记录，供查询与旧结果结算；新任务不生成计划，也不提供确认和拒绝接口。CLI 的计划与执行依据保存在自身 Journal 中。
 
 | 字段 | SQL 定义 | 含义 |
 | --- | --- | --- |
@@ -169,7 +169,7 @@ Web 可审阅的计划投影。Backend 保存已认证的确认与拒绝意图�
 | execution_run_id | VARCHAR(36) REFERENCES runs(id) | 已绑定的执行任务，失败或取消后仍保留 |
 | created_at | TIMESTAMPTZ NOT NULL DEFAULT now() | 版本投影创建时间 |
 
-确认接口在同一事务中创建 Execute Run 并绑定版本；Worker 再根据私有 Journal 校验后消费。没有私有证据时任务失败，不从投影恢复授权。Plan 输入不会推进 sessions.current_snapshot_id，确认时 runs.snapshot_id 复用源 Plan 的确切快照。
+旧记录中的 source_run_id 和 execution_run_id 保留原关联。未执行或已失效的历史计划不会自动授权新任务，需新建 Web 对话继续。旧 Plan 输入不会成为会话成功文件版本。
 
 ### tool_approvals
 
@@ -276,11 +276,13 @@ Docker 卷是容器使用的持久存储空间。`snapshots` 和 `artifacts` 是
 | /data/snapshots/<snapshot_id>/ | 不可变文件内容，Backend 与 Worker 共享 |
 | /data/artifacts/<run_id>/ | 每轮可下载的产物内容 |
 
-Journal schema_version=1，type 可为 started、messages、prune、compact、finished、plan。started 固定模型并追加问题；messages 追加完整模型/工具批次；prune 记录替换项；compact 记录被替换前缀长度和摘要；finished 记录最后用量。摘要原文和旧输出仍可在之前的日志记录里恢复。
+Journal schema_version=1，type 可为 started、messages、prune、compact、finished、plan、mode_changed。started 固定模型并追加问题；messages 追加完整模型/工具批次；prune 记录替换项；compact 记录被替换前缀长度和摘要；finished 记录最后用量。摘要原文和旧输出仍可在之前的日志记录里恢复。
 
 plan 记录保存一份完整 PlanVersion：计划 ID／版本、正文、生成 Run、所有者、上下文修订与摘要、指令／运行配置／权限摘要、读取依赖、状态、失效原因和执行 Run ID。Session.run_sequence 按 started 记录递增，Session.plans 按同一计划版本的最后一条记录重建。状态变化继续追加，不删除旧正文或旧版本。
 
-计划确认在同一会话锁内追加 approved 和 execution_run_id，然后开始新 Execute Run；该版本从此不能再次消费，即使随后崩溃。Web 的 session_plans 另存公开投影与宿主决定，不能将 tool_approvals 当作计划确认表。新版读取旧日志无需改写；旧代码不认识 plan 记录，回退需使用匹配代码和日志备份。
+交互工作流在同一会话锁内追加 approved、execution_run_id 和 execution_revision，绑定当前 Run 后继续执行；兼容确认命令仍创建新 Execute Run。该版本从此不能再次消费，即使随后崩溃。Web 的历史 session_plans 保留旧投影与决定，tool_approvals 仅记录工具审批。新版读取旧日志无需改写；旧代码不认识 plan 记录，回退需使用匹配代码和日志备份。
+
+mode_changed 保存 ModeState（mode、phase、previous_mode），恢复为 Session.control_state；阶段切换先落盘再更新内存。execution_revision 固定执行阶段对应的会话 Run 序号，旧记录缺省按跨 Run 规则核验。新读者接受旧日志；旧代码不认识 mode_changed，回退需匹配版本及日志备份。中断恢复不会自动接续已批准执行，须重新规划。
 
 Receipt 为 {"schema_version":1,"attempt_id":"...","result":{...}}，先写临时文件、fsync、原子替换并同步目录。它承担结果重发。sandbox.json 保存已知沙箱标识，失联时用于清理。owner.lock 和会话 flock 分别限制同 Run 及同 Session 的并发写入。
 
@@ -300,7 +302,7 @@ Redis 缓存恢复以 PostgreSQL 为准，刷新令牌丢失需要重新登录�
 
 Flyway 启动时按 V1–V7 顺序升级数据库。V2 加项目归档，V3 加 token_version 和额外禁用模型，V4 加个人 workspace，V5 加会话/结果快照并从历史成功输入补初值，V6 加自动审批。V7 加 Run 模式、确认引用、文件基础版本和 session_plans；历史 Run 默认 execute，不为旧任务补造计划证据。V5 初值来自历史输入快照，升级后应核对实际产物与会话文件。
 
-升级 V7 时需使用匹配的 Backend、Worker 和前端。Backend 启动自动执行迁移；部署前备份数据库和私有日志，排空旧活动任务。此迁移只新增字段及表，不改写历史会话消息。
+升级 V7 时需使用匹配的 Backend、Worker 和前端。Backend 启动自动执行迁移；部署前备份数据库和私有日志，排空旧活动任务。此迁移只新增字段及表，不改写历史会话消息。关闭 Web Plan 不修改 V7 文件、不删表或历史数据，无需新增数据库迁移；部署前排空或停止旧活动任务，旧排队 Plan 由新版 Worker 明确拒绝。
 
 旧 Python 数据由 [migrate_runtime.py](../../deploy/migrate_runtime.py)离线转换。停止任务入口并排空活动执行后，把包含 sessions/ 与 runs/ 的根目录复制到新目标；源目录保留。脚本给旧 Journal/Receipt 加版本 1，校验转换，并保留不完整日志尾以供常规恢复。
 

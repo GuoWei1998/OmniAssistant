@@ -14,6 +14,7 @@ from omniassistant.commands.dispatcher import COMMANDS, CommandAction, dispatch
 from omniassistant.config import Settings
 from omniassistant.configuration import ConfigService
 from omniassistant.contracts.modes import tool_available
+from omniassistant.contracts.plan_review import PlanReviewDecision
 from omniassistant.contracts.plans import PlanRef
 from omniassistant.contracts.requests import TaskIntent
 from omniassistant.contracts.runs import RunResult
@@ -65,9 +66,41 @@ class TerminalApproval:
         return answer.strip().lower() in {"y", "yes"}
 
 
+class TerminalPlanReview:
+    async def review(self, request):
+        plan = request.plan
+        print(f"\nPlan: {plan.plan_id} v{plan.version}\n{plan.text}", file=sys.stderr)
+        if not sys.stdin.isatty():
+            return PlanReviewDecision("cancel")
+        try:
+            answer = (
+                (
+                    await read_line(
+                        "Plan decision: [a] approve and execute / [r] revise / [c] cancel: "
+                    )
+                )
+                .strip()
+                .lower()
+            )
+            if answer in ("a", "approve"):
+                return PlanReviewDecision("approve")
+            if answer in ("r", "revise"):
+                return PlanReviewDecision("revise", await read_line("Feedback> "))
+        except EOFError:
+            pass
+        return PlanReviewDecision("cancel")
+
+
 def show_progress(event: dict):
     kind, data = event["type"], event["data"]
-    if kind == "step.started":
+    if kind == "mode.changed":
+        print(f"[mode] {data['mode']} ({data['phase']})", file=sys.stderr)
+    elif kind == "plan.proposed" and data.get("reason"):
+        print(
+            f"[plan] Cannot confirm: {data['reason']}. Narrow the search and replan.",
+            file=sys.stderr,
+        )
+    elif kind == "step.started":
         print(f"[step {event['step_id']}] Requesting model…", file=sys.stderr)
     elif kind.startswith("context."):
         print(
@@ -176,12 +209,18 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         provider,
         coding_tools(),
         TerminalApproval(),
+        plan_reviewer=TerminalPlanReview(),
         observer=show_progress,
         execution_factory=execution_factory,
         permissions=PermissionService(host_rules=settings.permission_rules),
     )
+    mode_override = arguments.mode
+
+    def current_mode():
+        return mode_override or (session.control_state.mode if session.control_state else "execute")
+
     try:
-        runtime.context(session, config, execution_mode, mode=arguments.mode)
+        runtime.context(session, config, execution_mode, mode=current_mode())
         if not arguments.task:
             print("OmniAssistant — /help for commands.", file=sys.stderr)
         exit_code = 0
@@ -200,18 +239,20 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                             return exit_code
                         case "new":
                             session = Session(arguments.workspace)
+                            mode_override = arguments.mode
                         case "resume":
                             session = store.load(arguments.workspace, intent.argument or "last")
+                            mode_override = arguments.mode
                         case "context":
                             report = runtime.context(
-                                session, config, execution_mode, mode=arguments.mode
+                                session, config, execution_mode, mode=current_mode()
                             )
                             value = report.report(
                                 session.history,
                                 tuple(
                                     tool
                                     for tool in runtime.registry.schemas()
-                                    if tool_available(arguments.mode, tool.name)
+                                    if tool_available(current_mode(), tool.name)
                                 ),
                                 config,
                             )
@@ -221,9 +262,12 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                             value.update(
                                 session_id=session.session_id,
                                 usable=session.usable,
-                                mode=arguments.mode,
-                                next_mode=arguments.mode,
+                                mode=current_mode(),
+                                next_mode=current_mode(),
                                 last_run_mode=session.last_mode,
+                                phase=session.control_state.phase
+                                if session.control_state
+                                else None,
                                 execution_environment=execution_mode,
                                 configuration=resolved.snapshot(),
                             )
@@ -274,7 +318,7 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                             print(json.dumps(resolved.snapshot()), file=sys.stderr)
                         case "permissions":
                             print(
-                                json.dumps(runtime.permissions.snapshot(mode=arguments.mode)),
+                                json.dumps(runtime.permissions.snapshot(mode=current_mode())),
                                 file=sys.stderr,
                             )
                             print(
@@ -286,13 +330,14 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                     continue
                 intent = replace(intent, configuration=resolved)
                 if isinstance(intent, TaskIntent):
-                    intent = replace(intent, mode=arguments.mode)
+                    intent = replace(intent, mode=current_mode())
                 result = await execute(runtime, session, intent)
             except (ValueError, OSError, EventLogError) as error:
                 if arguments.task:
                     raise
                 print(str(error), file=sys.stderr)
                 continue
+            mode_override = None
             show_result(result, arguments.json)
             exit_code = EXIT_CODES[result.status]
             if arguments.task or result.status == "cancelled":
@@ -332,8 +377,11 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument(
         "--mode",
         choices=("execute", "plan"),
-        default="execute",
-        help="plan allows only reading/searching; returns a plan without execution",
+        default=None,
+        help=(
+            "Initial mode; defaults to the saved session mode or execute. "
+            "Plan requires explicit review before execution."
+        ),
     )
     result.add_argument("--model-timeout", type=float)
     result.add_argument("--tool-timeout", type=float)

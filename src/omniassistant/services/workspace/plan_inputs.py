@@ -20,6 +20,7 @@ class PlanningWorkspace(ReadOnlyWorkspace):
         self.listings = {}
         self.existence = {}
         self.error = None
+        self.excluded = {}
 
     def remember(self, values, path, value):
         if len(values) >= 4096 and path not in values:
@@ -33,6 +34,21 @@ class PlanningWorkspace(ReadOnlyWorkspace):
         try:
             data = await super().read(path, limit)
         except (ToolError, OSError, TimeoutError):
+            self.error = "input_unavailable"
+            raise
+        self.remember(self.reads, path, hashlib.sha256(data).hexdigest())
+        return data
+
+    async def search_read(self, path, limit):
+        try:
+            data = await self._workspace.read(path, limit)
+        except ToolError as error:
+            if error.code in {"file_too_large", "path_denied", "not_regular"}:
+                self.remember(self.excluded, path, (limit, error.code))
+            else:
+                self.error = "input_unavailable"
+            raise
+        except (OSError, TimeoutError):
             self.error = "input_unavailable"
             raise
         self.remember(self.reads, path, hashlib.sha256(data).hexdigest())
@@ -68,6 +84,7 @@ class PlanningWorkspace(ReadOnlyWorkspace):
             tuple(self.listings.items()),
             tuple(self.existence.items()),
             error,
+            tuple((path, limit, code) for path, (limit, code) in self.excluded.items()),
         )
 
     async def checkpoint(self, timeout_s):
@@ -86,6 +103,14 @@ async def verify_inputs(workspace, evidence):
     if workspace_key(workspace) != evidence.workspace:
         return "workspace_changed"
     try:
+        for path, limit, expected in evidence.excluded:
+            try:
+                await workspace.read(path, limit)
+            except ToolError as error:
+                if error.code == expected:
+                    continue
+                return "input_exclusion_changed"
+            return "input_exclusion_changed"
         for path, names in evidence.listings:
             current, truncated = await workspace.files(path)
             if truncated or tuple(sorted(current)) != names:

@@ -3,6 +3,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from omniassistant.contracts.messages import Message, Usage
+from omniassistant.contracts.modes import ModeState
 from omniassistant.contracts.plans import PlanVersion
 
 
@@ -22,6 +23,7 @@ class Session:
     journal_size: int = 0
     run_sequence: int = 0
     last_mode: str | None = None
+    control_state: ModeState | None = None
     plans: dict[tuple[str, int], PlanVersion] = field(default_factory=dict)
 
     def __post_init__(self):
