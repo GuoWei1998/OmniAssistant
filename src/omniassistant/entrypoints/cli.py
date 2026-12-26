@@ -4,31 +4,21 @@ import argparse
 import asyncio
 import json
 import sys
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 
 from omniassistant import __version__
-from omniassistant.application import execute
-from omniassistant.bootstrap import build_engine
-from omniassistant.commands.dispatcher import CommandAction, dispatch
-from omniassistant.commands.handlers import CommandContext, handle_command
-from omniassistant.commands.services import RuntimeCommandServices, public_plan
-from omniassistant.config import Settings
-from omniassistant.configuration import ConfigService
-from omniassistant.contracts.commands import CommandData, CommandError, CommandRequest
+from omniassistant.commands.services import public_plan
+from omniassistant.contracts.commands import CommandData, CommandError, HostActionResult
 from omniassistant.contracts.plan_review import PlanReviewDecision
-from omniassistant.contracts.requests import TaskIntent
 from omniassistant.contracts.runs import RunResult
+from omniassistant.entrypoints.cli_bootstrap import cli_application
 from omniassistant.errors import EventLogError
 from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.permissions.protocol import ApprovalRequest
-from omniassistant.permissions.service import PermissionService
 from omniassistant.services.api.deepseek import DeepSeekProvider
-from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, http_base, transfer_paths
-from omniassistant.services.workspace.local import LocalWorkspace
 from omniassistant.sessions.service import INTERRUPTED
 from omniassistant.sessions.transcript import Session
-from omniassistant.tools import coding_tools
 
 EXIT_CODES = {"completed": 0, "failed": 1, "limited": 2, "cancelled": 130}
 
@@ -204,83 +194,24 @@ def show_result(result: RunResult, as_json: bool):
 
 
 async def run_cli(arguments: argparse.Namespace) -> int:
-    settings = Settings.load(arguments.env_file)
-    overrides = {
-        "model": arguments.model,
-        "max_steps": arguments.max_steps,
-        "model_timeout_s": arguments.model_timeout,
-        "tool_timeout_s": arguments.tool_timeout,
-        "max_output_tokens": arguments.max_output_tokens,
-    }
-    resolved = ConfigService.for_host(
-        settings,
-        host_defaults={"max_steps": 20},
-        request={name: value for name, value in overrides.items() if value is not None},
-        request_source="cli",
-    )
-    config = resolved.values
     store = JournalRepository(arguments.workspace / ".omniassistant/sessions")
     session = (
         store.load(arguments.workspace, arguments.resume)
         if arguments.resume
         else Session(arguments.workspace)
     )
-    if session.interrupted:
+    if session.interrupted and not arguments.json:
         print(INTERRUPTED, file=sys.stderr)
     if not arguments.task and not sys.stdin.isatty():
         raise ValueError("Pass a task argument when stdin is not interactive.")
-    manager_url = arguments.agent_env_url or settings.agent_env_url
-    execution_mode = arguments.execution or ("sandbox" if manager_url else "local")
 
-    def execution_factory(session, events):
-        return LocalWorkspace(session.workspace)
-
-    if execution_mode == "sandbox":
-        if not manager_url:
-            raise ValueError(
-                "Sandbox mode requires --agent-env-url or OMNIASSISTANT_AGENT_ENV_URL."
-            )
-        manager_url = http_base(manager_url)
-        uploads, exports = transfer_paths(arguments.upload), transfer_paths(arguments.export)
-        if config.tool_timeout_s > 300:
-            raise ValueError("Sandbox tool timeout cannot exceed 300 seconds.")
-
-        def execution_factory(session, events):
-            return AgentEnvWorkspace(
-                manager_url,
-                session.workspace,
-                events,
-                uploads,
-                exports,
-                manager_token=settings.agent_env_token,
-            )
-    elif arguments.upload or arguments.export:
-        raise ValueError("--upload and --export require sandbox mode.")
-
-    provider = DeepSeekProvider(
-        settings.api_key,
-        settings.base_url,
-        context_window=config.context_window,
-        thinking=config.thinking,
-    )
-    runtime = build_engine(
-        provider,
-        coding_tools(),
-        TerminalApproval(),
+    async with cli_application(
+        arguments,
+        approval=TerminalApproval(),
         plan_reviewer=TerminalPlanReview(),
-        plan_review_timeout_s=None,
         observer=show_progress,
-        execution_factory=execution_factory,
-        permissions=PermissionService(host_rules=settings.permission_rules),
-    )
-    command_services = RuntimeCommandServices(runtime)
-    mode_override = arguments.mode
-
-    def current_mode():
-        return mode_override or (session.control_state.mode if session.control_state else "execute")
-
-    try:
-        runtime.context(session, config, execution_mode, mode=current_mode())
+        provider_factory=DeepSeekProvider,
+    ) as application:
         if not arguments.task:
             print("OmniAssistant — /help for commands.", file=sys.stderr)
         exit_code = 0
@@ -292,38 +223,36 @@ async def run_cli(arguments: argparse.Namespace) -> int:
             if not task:
                 continue
             try:
-                intent = dispatch(task, config)
-                if isinstance(intent, CommandAction):
-                    match intent.name:
-                        case "exit":
-                            return exit_code
+                result = await application.handle(session, task)
+                if isinstance(result, HostActionResult):
+                    match result.action:
                         case "new":
                             session = Session(arguments.workspace)
-                            mode_override = arguments.mode
+                            application.reset_session()
                         case "resume":
-                            session = store.load(arguments.workspace, intent.argument or "last")
-                            mode_override = arguments.mode
-                        case _:
-                            command_result = handle_command(
-                                CommandRequest("/" + intent.name, intent.arguments),
-                                CommandContext(
-                                    session,
-                                    resolved,
-                                    command_services,
-                                    current_mode(),
-                                    execution_mode,
-                                ),
-                            )
-                            if command_result.mode_changed:
-                                mode_override = None
-                            show_command_result(command_result, arguments.json)
-                    if arguments.task:
+                            try:
+                                session = store.load(arguments.workspace, result.selector or "last")
+                            except (ValueError, OSError) as error:
+                                raise CommandError(
+                                    "unavailable_state",
+                                    result.command,
+                                    "Unable to restore the requested session.",
+                                    reason="session_restore_failed",
+                                ) from error
+                            application.reset_session()
+                            if session.interrupted and not arguments.json:
+                                print(INTERRUPTED, file=sys.stderr)
+                    if arguments.json:
+                        print(json.dumps(asdict(result), ensure_ascii=False), file=sys.stderr)
+                    if result.action == "exit":
                         return exit_code
-                    continue
-                intent = replace(intent, configuration=resolved)
-                if isinstance(intent, TaskIntent):
-                    intent = replace(intent, mode=current_mode())
-                result = await execute(runtime, session, intent)
+                elif isinstance(result, CommandData):
+                    show_command_result(result, arguments.json)
+                else:
+                    show_result(result, arguments.json)
+                    exit_code = EXIT_CODES[result.status]
+                    if result.status == "cancelled":
+                        return exit_code
             except CommandError as error:
                 if arguments.json:
                     print(json.dumps(asdict(error.result), ensure_ascii=False), file=sys.stderr)
@@ -332,18 +261,16 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                 if arguments.task:
                     return 1
                 continue
-            except (ValueError, OSError, EventLogError) as error:
+            except EventLogError:
+                # A failed audit trail must stop this host, not accept another operation.
+                raise
+            except (ValueError, OSError) as error:
                 if arguments.task:
                     raise
                 print(str(error), file=sys.stderr)
                 continue
-            mode_override = None
-            show_result(result, arguments.json)
-            exit_code = EXIT_CODES[result.status]
-            if arguments.task or result.status == "cancelled":
+            if arguments.task:
                 return exit_code
-    finally:
-        await provider.aclose()
 
 
 def parser() -> argparse.ArgumentParser:

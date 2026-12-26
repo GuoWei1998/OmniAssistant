@@ -52,6 +52,12 @@ def retry_delay(value: str | None) -> float:
             return 0
 
 
+def model_capabilities(model: str, context_window: int) -> ModelCapabilities:
+    """Static capability metadata, available without credentials or a client."""
+    known = {"deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash"}
+    return ModelCapabilities(model in known, context_window)
+
+
 class DeepSeekProvider:
     def __init__(
         self,
@@ -87,8 +93,7 @@ class DeepSeekProvider:
         self._owns_client = client is None
 
     def capabilities(self, model: str) -> ModelCapabilities:
-        known = {"deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash"}
-        return ModelCapabilities(model in known, self.context_window)
+        return model_capabilities(model, self.context_window)
 
     async def aclose(self):
         if self._owns_client:

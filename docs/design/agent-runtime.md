@@ -396,65 +396,44 @@ CapabilityAssembler 待实现。其职责占位为汇集工具、命令、上下
 
 #### 8.3.1 命令系统：CommandRegistry / Dispatcher
 
-功能：处理用户显式控制请求。命令属于控制面，模型调用的工具属于行动面；两者不能互相绕过权限规则。
+命令系统处理用户显式控制请求，统一命令定义、参数校验、结果和错误。应用路由区分普通任务、专用压缩、查询、计划控制与宿主动作。工具权限和审批仍由执行层落实。
 
-##### 当前实现与问题
-
-当前为部分实现。CLI 使用静态命令映射和分发器，普通文本返回 TaskIntent，`/compact` 返回 CompactIntent，`/approve-plan` 返回 ConfirmPlanIntent，其余命令返回 CommandAction，由 run_cli 分支处理。Application 将三个执行意图转交 QueryEngine。现有命令清单见[接口契约](contracts.md)。
-
-未知 CLI 命令直接报错，不发送给模型；查询命令不进入模型工具循环。`/config` 已读取真实生效配置，`/permissions` 已读取 PermissionService。Web 和评测直接构造类型化请求，不经过 CLI 命令解析。
-
-| 问题 | 影响 |
-| --- | --- |
-| 命令定义分散，压缩与计划确认另有特殊分支 | 新增命令需同时维护解析、帮助和路由 |
-| 参数校验分布在 Dispatcher 和 CLI | 参数错误提示不统一，处理器仍要解析原始字符串 |
-| 查询、计划控制和展示集中在 run_cli | 难以独立测试和复用，CLI 需要了解多个服务的内部数据 |
-| 缺少统一命令结果与错误分类 | JSON 输出和普通文本输出不一致，宿主难以稳定识别失败原因 |
-| 宿主支持范围和状态要求没有集中声明 | 命令是否可用依赖入口分支，帮助信息难以反映实际能力 |
-| 查询前已执行完整配置加载与模型装配 | 本地查询依赖与模型执行依赖尚未分开 |
-
-CLI 在活动任务中不读取新命令；运行中查询涉及并发输入、审批交互和状态一致性，留作后续独立迭代。
-
-##### 目标架构与职责
-
-命令层统一定义、解析和处理显式控制请求；应用路由根据请求类型选择查询、控制、宿主动作或 Runtime 执行入口。保留现有 QueryEngine、权限判定和 Plan 工作流，不在命令处理器中复制这些规则。
+##### 职责与调用架构
 
 ```mermaid
 flowchart TD
-    Input[CLI 用户输入] --> Dispatcher[Dispatcher：识别命令与校验参数]
-    Registry[CommandRegistry / CommandSpec：定义、用法及宿主范围] --> Dispatcher
-    Dispatcher --> Router[Application / InputRouter：请求路由]
-    Typed[Web / 评测：类型化请求] --> Router
+    Input[CLI 用户输入] --> App[Application.handle：解析与路由]
+    App --> Registry[CommandRegistry / CommandSpec：查找、参数与可用性校验]
+    App --> Handlers[查询与控制处理器]
+    Handlers --> Services[CommandServices：配置、权限、上下文、状态与计划]
+    Services --> Runtime[Runtime 服务：落实状态与持久化规则]
 
-    Router --> Query[查询处理器]
-    Query --> Services[配置、权限、上下文与状态服务]
-    Router --> Control[控制处理器]
-    Control --> Plan[现有计划与模式服务]
-
-    Router --> Execution[任务 / 压缩 / 计划确认意图]
-    Execution --> Engine[QueryEngine]
+    App --> Execution[任务 / 压缩 / 计划确认意图]
+    Typed[Web / 评测：类型化请求] --> Execute[execute：统一执行路由]
+    Execution --> Execute
+    Execute --> Engine[QueryEngine]
     Engine --> Loop[普通任务：QueryLoop]
     Engine --> Compact[手动压缩：专用摘要路径]
 
-    Router --> HostAction[宿主动作结果：新建、恢复、退出]
+    App --> HostAction[HostActionResult：新建、恢复、退出]
     HostAction --> Host[CLI：管理会话与进程]
-    Query --> Result[结构化命令结果]
-    Control --> Result
-    Result --> Render[宿主展示：文本或 JSON]
+    Handlers --> Result[CommandData / CommandError]
+    Result --> Render[CLI：文本或 JSON 展示]
+    Engine --> RunResult[RunResult：执行结果]
+    RunResult --> Render
 ```
-
-图中为目标设计，尚未全部实现。Web 与评测复用类型化执行路径，不要求接入斜杠命令或实现全部命令能力。
 
 | 模块 | 职责与边界 |
 | --- | --- |
-| CommandSpec | 声明名称、说明、用法、参数定义、宿主范围、会话与运行状态要求及处理器 |
-| CommandRegistry | 装配时注册内置命令，检查名称冲突与定义错误，之后冻结；按宿主生成帮助清单 |
-| Dispatcher | 识别普通文本和命令，依据规格解析、校验参数，输出类型化请求；不打印、不调用模型 |
-| Application / InputRouter | 检查宿主能力和当前状态，选择处理器或现有执行入口 |
-| 查询与控制处理器 | 通过明确的服务接口读取数据或请求状态变更，不直接操作底层持久化文件 |
-| 宿主适配器 | 提供当前会话、配置及服务访问能力，展示结果，执行本宿主的会话与进程动作 |
+| CommandSpec / ParameterSpec | 声明名称、说明、用法、类别、参数、宿主范围、会话与运行状态要求 |
+| CommandRegistry | 保存内置命令规格，检查重名和定义错误，冻结后禁止追加；按宿主提供帮助清单 |
+| Application | 接收文本或 CommandRequest，检查命令与参数，分流请求；为执行意图补全生效配置和模式 |
+| 查询与控制处理器 | 通过 CommandServices 读取数据或请求状态变更，返回结构化结果，不打印、不执行模型工具循环 |
+| RuntimeCommandServices | 将处理器需要的接口接到现有 Runtime 服务，不另建配置、权限或计划状态 |
+| CLI 装配 | 加载配置，装配工具、权限、审批和执行环境，按需创建模型客户端并负责关闭 |
+| CLI 交互 | 读取输入、展示结果；根据宿主动作创建或恢复会话、退出进程 |
 
-处理器只取得所需服务接口，不接收终端、React、数据库连接等对象。首轮注册现有内置命令；插件来源、动态注册和能力刷新待后续扩展。
+内置注册表在 Python 导入 builtins 模块时构建并冻结，同一进程后续输入复用该表。帮助清单与参数规则使用同一份规格。Dispatcher 保留兼容分发接口；CLI 主流程由 Application 调用注册表解析，不依赖旧 CommandAction 分支。
 
 ##### 请求分类与参数校验
 
@@ -462,60 +441,52 @@ flowchart TD
 | --- | --- | --- |
 | 普通任务 | 修改 sample.txt 并验证 | 生成 TaskIntent，进入 QueryEngine 工具循环 |
 | 专用压缩 | `/compact [关注点]` | 生成 CompactIntent；可能请求摘要模型，不进入普通工具循环 |
-| 查询 | `/help`、`/status`、`/config`、`/permissions`、`/context` | 读取服务或只读视图，不调用模型、不新增 Run、不改写会话历史 |
-| 控制 | `/plan`、`/exit-plan`、修改或拒绝计划 | 调用现有控制服务；需要变更状态时沿用会话写锁和 Journal |
-| 计划确认 | `/approve-plan PLAN_ID VERSION` | 生成 ConfirmPlanIntent，核验确切版本后由既有入口创建执行任务 |
-| 宿主动作 | `/new`、`/resume`（可选 ID 或 last）、`/exit` | 返回动作，由 CLI 创建、替换会话或结束交互，不进入模型循环 |
+| 查询 | `/help`、`/status`、`/config`、`/permissions`、`/context` | 读取服务或只读视图，不调用模型、不新增 Run、不改写会话日志 |
+| 控制 | `/plan`、`/exit-plan`、修改或拒绝计划 | 调用现有控制服务；状态变更沿用会话写锁和 Journal |
+| 计划确认 | `/approve-plan PLAN_ID VERSION` | 生成 ConfirmPlanIntent，核验确切版本后创建独立执行任务 |
+| 宿主动作 | `/new`、`/resume`（可选 ID 或 last）、`/exit` | 返回 HostActionResult，由 CLI 管理会话或进程 |
 
-`/plan` 按当前模式处理：执行模式下进入 Plan；Plan 模式下查看当前计划；`/plan PLAN_ID VERSION` 始终只查询指定版本。`/exit-plan` 仅切换后续输入的模式，不执行计划。详细状态与确认规则见第 8.3.6 节。
+`/plan` 在执行模式下进入 Plan，在 Plan 模式下查看当前计划；`/plan PLAN_ID VERSION` 始终查询指定版本。`/exit-plan` 切换后续输入的模式，不执行计划。计划状态与确认规则见第 8.3.6 节。
 
-参数在进入处理器前完成校验，包括必填项、参数个数、类型及取值范围。例如计划版本必须为正整数，`/revise-plan PLAN_ID VERSION NEW_TEXT` 的正文保留内部空格，`/compact` 的剩余文本作为完整关注点。空白输入不创建任务。命令用法和帮助清单由同一份规格生成，避免重复维护。
+参数在进入处理器前完成校验，包括必填项、参数个数、类型及取值范围。计划版本必须为正整数；`/revise-plan PLAN_ID VERSION NEW_TEXT` 的正文和 `/compact` 的关注点保留内部空格与换行。直接构造的 CommandRequest 也检查参数形状、宿主和状态，不能绕过文本解析的限制。CLI 忽略空白输入；直接提交空白文本返回 invalid_arguments，不创建任务。
 
-##### 结构化结果与错误
+##### 结果与错误
 
-命令层返回可序列化结果，宿主负责展示。执行请求继续返回既有 RunResult，不把任务结果与查询结果混成同一种状态含义。
-
-| 结果 | 内容 |
+| 结果 | 内容与用途 |
 | --- | --- |
-| 数据或提示结果 | 命令名、稳定结果类型、结构化数据及可选提示；用于查询和控制完成后的反馈 |
-| 宿主动作结果 | 动作类型和已校验参数；由宿主执行，执行失败仍需返回明确错误 |
-| 命令错误 | 稳定错误码、可读说明、可选用法；不暴露凭据或内部异常详情 |
+| CommandData | command、data、message、mode_changed；承载查询数据、控制反馈及模式变更通知 |
+| HostActionResult | command、action、selector；要求宿主新建、恢复或退出会话 |
+| CommandFailure / CommandError | code、command、message、usage、reason；异常携带可序列化错误结果，reason 保留服务原因码 |
+| RunResult | 沿用任务执行结果，包含状态、停止原因、用量及日志等信息 |
 
-错误至少区分 unknown_command（未知命令）、invalid_arguments（参数错误）、unsupported_host（宿主不支持）、unavailable_state（当前状态不允许）。服务访问失败需保留可辨认的失败类别；日志或结果不明故障沿用既有停止规则，不能伪装成普通参数错误后继续。
+命令错误区分 unknown_command（未知命令）、invalid_arguments（参数错误）、unsupported_host（宿主不支持）和 unavailable_state（当前状态不允许）。已知但不可用的命令明确报错，不回落为模型任务。计划服务错误保留 plan_stale、plan_not_found 等原因；日志失败向上传播并停止 CLI，不能当作普通参数错误继续。
 
-已知但不可用的命令也必须明确报错，不能回落为模型任务。CLI 的文本和 `--json` 展示使用同一结果，JSON 模式不混入额外的人类提示。帮助和不依赖模型的查询按所需能力装配，模型凭据及连接检查延迟到实际执行路径。
+CLI 普通文本和 `--json` 展示使用同一份结果。单次命令的 JSON 结果与命令错误写入 stderr，任务的 RunResult JSON 写入 stdout；命令 JSON 不混入额外的人类提示。宿主动作完成后才报告成功，恢复失败返回 session_restore_failed。
 
 ##### 配置、权限与状态归属
 
-- 配置查询读取 ResolvedConfig 的生效值和字段来源，不重新合并环境变量，不提供动态配置编辑，不返回 API Key 或令牌。
-- 权限查询读取 PermissionService 的规则、修订号和当前模式，明确宿主、用户及任务规则的适用范围；规则快照不等于某次工具调用的最终判定。
-- 状态查询组合服务提供的只读视图，不维护第二份会话、计划或任务事实。
-- 计划修改、拒绝、确认与模式切换调用现有服务，沿用版本校验、依赖核验、写锁和持久化。命令解析成功不代表操作已经获准。
-- 工具权限和审批继续由执行层落实。命令处理器不能直接执行工具、修改权限内部字段或以自动审批代替计划确认。
+- 配置查询读取 ResolvedConfig 的生效值和字段来源，不重新合并环境变量，不返回 API Key 或令牌。
+- 权限查询读取 PermissionService 的规则、修订号和当前模式，区分宿主、用户及任务规则；规则快照不等于某次工具调用的最终判定。
+- 状态查询组合服务提供的只读视图，不维护第二份会话、计划或任务事实。计划查询仅返回审阅字段，不公开依赖路径、指纹和内部摘要。
+- 计划修改、拒绝、确认与模式切换调用现有服务，沿用版本校验、依赖核验、写锁和持久化；自动工具审批不能替代计划确认。
+- Application 管理启动模式覆盖的生效与清除。宿主替换会话后通知 Application 重置覆盖规则，持久模式仍由会话 Journal 保存。
+- CLI 查询和本地控制不创建模型客户端、不要求 API Key；实际执行前才检查模型连接配置，客户端在后续任务中复用，退出时关闭。
 
 ##### 宿主支持范围
 
-| 宿主 | 本轮范围 |
+| 宿主 | 输入与支持范围 |
 | --- | --- |
-| CLI | 统一现有斜杠命令的定义、校验、路由与展示；保留 Plan 交互和兼容确认入口 |
-| Web | 保留现有 HTTP 操作与任务、压缩请求；聊天文本不自动套用 CLI 命令解析，Plan 入口继续关闭 |
-| 评测 | 直接提交类型化任务，使用评测配置与权限，不增加交互命令 |
+| CLI | 支持注册表中的 14 条斜杠命令、Plan 交互及指定版本确认；任务执行期间不接收新命令，通过终端中断取消 |
+| Web | 使用现有 HTTP 操作及类型化任务、压缩请求；聊天文本不解释为 CLI 命令，Plan 入口关闭 |
+| 评测 | 直接提交类型化任务，使用评测配置与权限，不接入交互命令 |
 
-宿主能力由可信入口声明。共享路由只能处理该宿主明确支持的操作，不能因 CLI 注册了某条命令就自动向 Web 或评测开放。
+命令注册不向其他宿主自动开放能力。Web 与评测共用 execute 执行路由，保留调用方指定的任务 ID、配置和模式；它们的身份、调度、取消与资源交付仍由各自入口负责。命令注册表不提供动态插件注册、运行中并发输入或配置编辑。
 
-##### 实施与验收
+##### 代码与验证入口
 
-实施顺序为：命令规格、注册表和结果契约 → 查询与控制处理器 → 应用路由及 CLI 精简 → 兼容测试与接口文档。首轮不修改数据库、MQ 或会话日志格式，不增加动态配置编辑、插件加载及运行中并发输入。
+实现入口：[命令规格与注册表](../../src/omniassistant/commands/registry.py)、[内置命令](../../src/omniassistant/commands/builtins.py)、[请求与结果契约](../../src/omniassistant/contracts/commands.py)、[处理器](../../src/omniassistant/commands/handlers.py)、[服务适配](../../src/omniassistant/commands/services.py)、[应用路由](../../src/omniassistant/application.py)、[CLI 装配](../../src/omniassistant/entrypoints/cli_bootstrap.py)及 [CLI](../../src/omniassistant/entrypoints/cli.py)。命令用法见[接口契约](contracts.md)。
 
-验收要求：
-
-- 命令可独立测试；覆盖重名注册、缺失或多余参数、非法版本和包含空格的正文。
-- 未知、宿主不支持及当前状态不可用的命令在执行前明确报错，不调用模型。
-- 查询使用真实服务数据，模型调用次数为零，不创建 Run 或改写会话历史；宿主动作也不进入模型循环。
-- `/compact` 仍走专用压缩入口，计划控制和确认不能绕过原有状态、版本、权限及依赖检查。
-- CLI 现有命令行为保持兼容，结构化结果及错误可稳定解析；Web 与评测原有执行链路不受影响。
-
-当前代码入口：[Dispatcher](../../src/omniassistant/commands/dispatcher.py)、[Application](../../src/omniassistant/application.py)、[CLI](../../src/omniassistant/entrypoints/cli.py)。
+验证覆盖命令重名与冻结、参数和错误分类、宿主可用性、查询零模型调用与日志不变、计划版本及依赖检查、会话新建与恢复、JSON 输出、模型客户端复用与关闭。测试入口为 [test_commands.py](../../tests/test_commands.py)、[test_command_handlers.py](../../tests/test_command_handlers.py)和 [test_application.py](../../tests/test_application.py)；Plan 与 CLI 兼容行为另由 test_plan_confirmation、test_plan_workflow、test_host_interaction 和 test_cli 覆盖。
 
 #### 8.3.2 工具系统：ToolRegistry / Scheduler / Executor
 
