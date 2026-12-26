@@ -10,12 +10,13 @@ from pathlib import Path
 from omniassistant import __version__
 from omniassistant.application import execute
 from omniassistant.bootstrap import build_engine
-from omniassistant.commands.dispatcher import COMMANDS, CommandAction, dispatch
+from omniassistant.commands.dispatcher import CommandAction, dispatch
+from omniassistant.commands.handlers import CommandContext, handle_command
+from omniassistant.commands.services import RuntimeCommandServices, public_plan
 from omniassistant.config import Settings
 from omniassistant.configuration import ConfigService
-from omniassistant.contracts.modes import tool_available
+from omniassistant.contracts.commands import CommandData, CommandError, CommandRequest
 from omniassistant.contracts.plan_review import PlanReviewDecision
-from omniassistant.contracts.plans import PlanRef
 from omniassistant.contracts.requests import TaskIntent
 from omniassistant.contracts.runs import RunResult
 from omniassistant.errors import EventLogError
@@ -133,17 +134,7 @@ def show_progress(event: dict):
 
 def show_plan(plan, as_json=False):
     """Display the reviewable plan, never its private dependency evidence."""
-    visible = {
-        key: getattr(plan, key)
-        for key in (
-            "plan_id",
-            "version",
-            "status",
-            "reason",
-            "text",
-            "execution_run_id",
-        )
-    }
+    visible = plan if isinstance(plan, dict) else public_plan(plan)
     if as_json:
         print(json.dumps(visible, ensure_ascii=False, indent=2), file=sys.stderr)
         return
@@ -153,8 +144,11 @@ def show_plan(plan, as_json=False):
         "rejected": "已拒绝",
         "invalidated": "不可执行",
     }
-    print(f"Plan: {plan.plan_id} v{plan.version} [{states[plan.status]}]", file=sys.stderr)
-    if plan.reason:
+    print(
+        f"Plan: {visible['plan_id']} v{visible['version']} [{states[visible['status']]}]",
+        file=sys.stderr,
+    )
+    if visible["reason"]:
         reasons = {
             "input_listing_incomplete": (
                 "搜索范围过大，文件列表不完整；可讨论，但执行前需缩小范围重新规划。"
@@ -164,8 +158,22 @@ def show_plan(plan, as_json=False):
             "user_exited_plan": "已手动退出规划，未执行此计划。",
             "user_rejected": "你已拒绝此版本。",
         }
-        print(reasons.get(plan.reason, f"原因：{plan.reason}"), file=sys.stderr)
-    print("\n" + plan.text, file=sys.stderr)
+        print(reasons.get(visible["reason"], f"原因：{visible['reason']}"), file=sys.stderr)
+    print("\n" + visible["text"], file=sys.stderr)
+
+
+def show_command_result(result: CommandData, as_json: bool):
+    if as_json:
+        print(json.dumps(asdict(result), ensure_ascii=False), file=sys.stderr)
+    elif "plan_id" in result.data:
+        show_plan(result.data)
+    elif result.command == "/help":
+        print(", ".join(command["name"] for command in result.data["commands"]), file=sys.stderr)
+    else:
+        if set(result.data) != {"mode"}:
+            print(json.dumps(result.data, ensure_ascii=False, indent=2), file=sys.stderr)
+        if result.message:
+            print(result.message, file=sys.stderr)
 
 
 def show_result(result: RunResult, as_json: bool):
@@ -265,6 +273,7 @@ async def run_cli(arguments: argparse.Namespace) -> int:
         execution_factory=execution_factory,
         permissions=PermissionService(host_rules=settings.permission_rules),
     )
+    command_services = RuntimeCommandServices(runtime)
     mode_override = arguments.mode
 
     def current_mode():
@@ -294,113 +303,20 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                         case "resume":
                             session = store.load(arguments.workspace, intent.argument or "last")
                             mode_override = arguments.mode
-                        case "context":
-                            report = runtime.context(
-                                session, config, execution_mode, mode=current_mode()
-                            )
-                            value = report.report(
-                                session.history,
-                                tuple(
-                                    tool
-                                    for tool in runtime.registry.schemas()
-                                    if tool_available(current_mode(), tool.name)
+                        case _:
+                            command_result = handle_command(
+                                CommandRequest("/" + intent.name, intent.arguments),
+                                CommandContext(
+                                    session,
+                                    resolved,
+                                    command_services,
+                                    current_mode(),
+                                    execution_mode,
                                 ),
-                                config,
                             )
-                            print(json.dumps(value, indent=2), file=sys.stderr)
-                        case "status":
-                            value = runtime.state.select(asdict)
-                            value.update(
-                                session_id=session.session_id,
-                                usable=session.usable,
-                                mode=current_mode(),
-                                next_mode=current_mode(),
-                                last_run_mode=session.last_mode,
-                                phase=session.control_state.phase
-                                if session.control_state
-                                else None,
-                                execution_environment=execution_mode,
-                                configuration=resolved.snapshot(),
-                            )
-                            latest = next(reversed(session.plans.values()), None)
-                            value["plan"] = (
-                                {
-                                    key: getattr(latest, key)
-                                    for key in (
-                                        "plan_id",
-                                        "version",
-                                        "status",
-                                        "reason",
-                                        "execution_run_id",
-                                    )
-                                }
-                                if latest
-                                else None
-                            )
-                            print(json.dumps(value), file=sys.stderr)
-                        case "help":
-                            print(
-                                ", ".join([*COMMANDS, "/compact", "/approve-plan"]), file=sys.stderr
-                            )
-                        case "exit-plan":
-                            runtime.set_mode(session, "execute")
-                            mode_override = None
-                            print(
-                                "Plan mode disabled. No plan was executed; "
-                                "next input uses execute mode.",
-                                file=sys.stderr,
-                            )
-                        case "plan" | "revise-plan" | "reject-plan":
-                            if intent.name == "plan" and not intent.argument:
-                                if current_mode() != "plan":
-                                    runtime.set_mode(session, "plan")
-                                    mode_override = None
-                                    print(
-                                        "Plan mode enabled. Next input is read-only.",
-                                        file=sys.stderr,
-                                    )
-                                    if arguments.task:
-                                        return exit_code
-                                    continue
-                                if not session.plans:
-                                    print(
-                                        "Plan mode enabled. No plan yet; "
-                                        "enter a task to begin planning.",
-                                        file=sys.stderr,
-                                    )
-                                    if arguments.task:
-                                        return exit_code
-                                    continue
-                            values = intent.argument.split(maxsplit=2)
-                            ref = None
-                            if values:
-                                if len(values) < 2:
-                                    raise ValueError("Specify PLAN_ID VERSION.")
-                                ref = PlanRef(values[0], int(values[1]))
-                            if intent.name == "plan":
-                                if len(values) > 2:
-                                    raise ValueError("Use /plan [PLAN_ID VERSION].")
-                                plan = runtime.get_plan(session, ref)
-                            elif intent.name == "revise-plan":
-                                if len(values) != 3:
-                                    raise ValueError("Use /revise-plan PLAN_ID VERSION NEW_TEXT.")
-                                plan = runtime.revise_plan(session, ref, values[2])
-                            else:
-                                if len(values) != 2:
-                                    raise ValueError("Use /reject-plan PLAN_ID VERSION.")
-                                plan = runtime.reject_plan(session, ref)
-                            show_plan(plan, arguments.json)
-                        case "config":
-                            print(json.dumps(resolved.snapshot()), file=sys.stderr)
-                        case "permissions":
-                            print(
-                                json.dumps(runtime.permissions.snapshot(mode=current_mode())),
-                                file=sys.stderr,
-                            )
-                            print(
-                                "File writes and commands require approval; explicit deny wins.",
-                                file=sys.stderr,
-                            )
+                            if command_result.mode_changed:
+                                mode_override = None
+                            show_command_result(command_result, arguments.json)
                     if arguments.task:
                         return exit_code
                     continue
@@ -408,6 +324,14 @@ async def run_cli(arguments: argparse.Namespace) -> int:
                 if isinstance(intent, TaskIntent):
                     intent = replace(intent, mode=current_mode())
                 result = await execute(runtime, session, intent)
+            except CommandError as error:
+                if arguments.json:
+                    print(json.dumps(asdict(error.result), ensure_ascii=False), file=sys.stderr)
+                else:
+                    print(str(error), file=sys.stderr)
+                if arguments.task:
+                    return 1
+                continue
             except (ValueError, OSError, EventLogError) as error:
                 if arguments.task:
                     raise
