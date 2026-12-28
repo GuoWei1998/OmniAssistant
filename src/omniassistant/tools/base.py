@@ -18,6 +18,7 @@ class PreparedOperation:
 class Tool(ABC):
     schema: ToolSchema
     requires_approval = False
+    source: dict | None = None
 
     async def prepare(self, arguments: dict, context: ToolContext) -> PreparedOperation:
         return PreparedOperation()
@@ -44,6 +45,9 @@ class ToolRegistry:
 
     def schemas(self) -> tuple[ToolSchema, ...]:
         return tuple(tool.schema for tool in self._tools.values())
+
+    def sources(self) -> list[dict]:
+        return [{"name": name, **tool.source} for name, tool in self._tools.items() if tool.source]
 
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)

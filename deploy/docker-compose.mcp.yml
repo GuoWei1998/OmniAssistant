@@ -1,0 +1,24 @@
+services:
+  mcp-weather:
+    build:
+      context: ../../omni-mcp-services
+    environment:
+      OMNI_MCP_WEATHER_TOKEN: ${OMNI_MCP_WEATHER_TOKEN:?required}
+      MCP_HOST: 0.0.0.0
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-127.0.0.1:*,localhost:*,mcp-weather:*}
+    ports: ["127.0.0.1:${MCP_WEATHER_PORT:-18090}:8000"]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    restart: unless-stopped
+  worker:
+    depends_on:
+      mcp-weather:
+        condition: service_healthy

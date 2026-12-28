@@ -924,6 +924,8 @@ OMNI_WORKSPACE_DOCKER_TEST=1 uv run pytest -q tests/test_workspaces.py -k real_d
 
 #### 8.4.3 Skills
 
+目前仅cli支持skills的使用，要在 Web 验证真正的 humanizer Skill，还需要接入可用 Skill 查询、用户选择、后端任务字段及 Worker 参数传递；仅把 Skill 文件放到服务器上不会自动启用。
+
 Skill 是可显式选择的任务指导，由 SKILL.md 的元数据和正文组成。用户选择后，正文通过 SkillContextProvider 进入本次任务；仓库中的 humanizer 可直接作为项目 Skill 使用。
 
 ##### 解析、索引与展开
@@ -984,7 +986,70 @@ Skill 不能修改系统指令、RunConfig、工具注册表、权限或审批�
 
 #### 8.4.6 MCP
 
-待实现。职责占位：管理连接、认证、能力发现、调用、资源读取与重连，将外部能力映射到统一工具和上下文来源。
+通过 MCP 接入外部业务工具。Client 随 OmniAssistant Runtime 运行；Server 位于独立的 omni-mcp-services 仓库。首个服务按经纬度查询 Open-Meteo 当前天气，返回温度、WMO 天气代码、带时区的观测时间及来源，不接受任意 URL，不读写任务文件。
+
+##### 代码与部署边界
+
+```mermaid
+flowchart TB
+    Browser[浏览器] --> Backend[OmniAssistant Backend]
+    Backend --> Queue[任务队列]
+    Queue --> Worker[Web Worker / Agent Runtime]
+    CLI[CLI / Agent Runtime] --> Adapter[MCP Tool 适配器]
+    Worker --> Adapter
+    Adapter --> Client[MCP Client：发现、调用、超时与关闭]
+    Client -->|Streamable HTTP| Server[omni-mcp-services：独立容器]
+    Server --> API[Open-Meteo API]
+    CLI --> Workspace[AgentEnvWorkspace]
+    Worker --> Workspace
+    Workspace --> Manager[agent-env Manager]
+    Manager --> Sandbox[沙箱内 agent]
+```
+
+三个仓库可部署在同一服务器。MCP Server 与 agent-env 各自维护进程和镜像；Client 是 Runtime 内的组件，不另建公共 Client 服务。浏览器不直连 MCP，也不持有服务凭据。MCP 天气查询执行在服务容器，不经过任务沙箱。
+
+| 模块 | 职责 |
+| --- | --- |
+| ServerConfig | 读取可信宿主指定的服务名、地址、工具白名单、只读声明、超时和凭据引用 |
+| MCPClient | 使用官方 Python SDK 1.x 完成协议协商、分页发现、调用和连接关闭 |
+| MCPTool | 将外部定义转换为现有 Tool，提供审批预览和来源元数据 |
+| 独立 MCP Server | 校验内部服务凭据及请求参数，调用固定天气 API，返回结构化结果 |
+| agent-env | 继续负责沙箱生命周期、命令和文件，不加入业务工具或 MCP Client |
+
+##### 配置、发现与注册
+
+配置从 CLI 指定的 .env／环境变量、或 Worker 环境变量读取，不接受聊天内容、项目文件或模型提供的新服务地址。未配置时不连接外部服务；评测默认不启用 MCP。
+
+OMNIASSISTANT_MCP_SERVERS 是 JSON 数组，每项包含 name、url、tools、可选 read_only、token_env 和 timeout_s。token_env 指向宿主环境中的凭据；凭据不进入 RunConfig、Prompt 或日志。内部调用使用 Bearer 服务凭据，跨公网须使用 HTTPS；首版不实现 OAuth 授权发现、用户授权或令牌刷新。
+
+CLI 装配时发现工具；Web 每个任务创建 Runtime 时发现。只注册白名单中的工具，名称为 mcp__服务名__工具名。拒绝重复服务名、重名工具、缺失工具、非法 Schema 和超限结果；注册后沿用 ToolRegistry 冻结规则。/mcp 查询发现结果及定义指纹，不启动模型循环。
+
+工具定义须有 object 根参数 Schema，使用现有 JSON Schema 校验。默认最多 8 个服务、每服务白名单 32 个工具；发现最多 8 页、64 个工具，单定义最多 64 KiB，单响应最多 1 MiB。工具定义占用现有上下文预算，不另设绕过预算的工具通道。
+
+##### 调用、权限与失败
+
+外部工具与内置工具共用 ToolScheduler、ToolExecutor、参数校验、PermissionService、ApprovalService、结果限长和事件记录。默认外部工具需要审批；只有可信宿主 read_only 白名单可取消这一基础询问，服务端 readOnlyHint 不构成授权。明确 deny 仍优先，Plan 首版不开放 MCP 工具。
+
+权限规则的 environment 仍表示当前 Run 的 Workspace 环境；外部调用实际发生在 MCP Server，审批预览须明确说明，不将其当作沙箱隔离。服务端还需独立校验业务访问权；内部共享凭据仅适用于本轮公共天气查询，不能作为未来多用户私有业务数据的授权方案。
+
+首版采用短生命周期连接：发现和每次调用各自创建 SDK 会话，并在同一异步任务中关闭。调用前重新取得定义并比较启动指纹，发现变化时拒绝调用，要求重新装配；不热更新任务工具表。新调用建立新连接，不重放旧调用，不自动重试 tools/call。
+
+| 场景 | 行为 |
+| --- | --- |
+| 启动发现失败、认证失败、工具缺失 | 装配失败，返回可识别错误，不启动模型任务 |
+| 参数错误、明确拒绝或未批准 | 在现有执行链路中停止，不发送 tools/call |
+| 业务工具返回 isError | 形成 mcp_tool_error，模型可解释失败 |
+| 只读调用超时、断连或响应超限 | 返回对应工具错误；不自动重试，下一次显式调用可建立新连接 |
+| 非只读调用已提交后超时、断连或取消 | 以 mcp_outcome_unknown 停止任务，不将结果不明操作作为普通失败重做 |
+| Runtime 结束或取消 | 关闭本次 SDK 会话和 HTTP 资源，不关闭共享 Server |
+
+工具结果只接收文本与结构化 JSON，不自动读取资源链接、处理图片、执行 Server Prompts、sampling 或 elicitation。来源名称及定义指纹记录在私有 run.started，tool.called／tool.finished 沿用原格式；凭据和原始连接异常不公开。
+
+##### 验证与部署入口
+
+测试覆盖真实 SDK 协商、发现与调用、认证、白名单、重名、Schema 变化、权限、审批、Plan 拒绝、超时、断连、取消、资源关闭及结果不明时不重发。天气 API 使用受控响应完成离线回归，另外提供独立真实 HTTP 联调入口。
+
+部署与手工验收见 [MCP 使用说明](../mcp.md)。Client 位于 src/omniassistant/integrations/mcp；Server 位于独立 omni-mcp-services 仓库，二者通过协议协作，不互相导入业务代码。
 
 #### 8.4.7 LSP
 

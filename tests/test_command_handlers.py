@@ -68,7 +68,7 @@ def test_queries_use_real_services_without_model_approval_or_persistence(tmp_pat
     assert results["/status"].data["configuration"] == context.configuration.snapshot()
     assert results["/status"].data["execution_environment"] == "local"
     assert results["/context"].data  # Actual context budget report, not a static placeholder.
-    assert len(results["/help"].data["commands"]) == 15
+    assert len(results["/help"].data["commands"]) == 16
     assert not provider.requests and not approval.requests
     assert not session.history and session.run_sequence == 0
     assert files(tmp_path) == before

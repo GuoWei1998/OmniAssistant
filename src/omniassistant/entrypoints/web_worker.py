@@ -32,6 +32,7 @@ from omniassistant.infrastructure.transport.worker_protocol import (
     uuid_key,
     verify_snapshot,
 )
+from omniassistant.integrations.mcp.tools import register_mcp_tools
 from omniassistant.permissions.protocol import ApprovalDecision
 from omniassistant.permissions.service import PermissionService
 from omniassistant.services.api.deepseek import DeepSeekProvider
@@ -185,9 +186,14 @@ class Job:
             )
             return self.sandbox
 
+        try:
+            registry = await register_mcp_tools(coding_tools(), settings.mcp_servers)
+        except BaseException:
+            await provider.aclose()
+            raise
         runtime = build_engine(
             provider,
-            coding_tools(),
+            registry,
             self,
             include_global_instructions=False,
             session_directory=sessions,

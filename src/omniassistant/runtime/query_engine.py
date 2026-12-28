@@ -393,6 +393,7 @@ class QueryEngine:
                     "confirmed_plan": asdict(confirmation) if confirmation else None,
                     "environment": execution.label,
                     "skills_requested": list(skills),
+                    "tool_sources": self.registry.sources(),
                     "context": recorded_snapshot.manifest(),
                 },
             )

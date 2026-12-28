@@ -33,6 +33,10 @@ def _help(request, context):
     return CommandData(request.name, {"commands": commands})
 
 
+def _mcp(request, context):
+    return CommandData(request.name, context.services.mcp())
+
+
 def _skills(request, context):
     return CommandData(request.name, context.services.skills())
 
@@ -136,6 +140,7 @@ HANDLERS = MappingProxyType(
     {
         "/help": _help,
         "/skills": _skills,
+        "/mcp": _mcp,
         "/config": _config,
         "/permissions": _permissions,
         "/status": _status,

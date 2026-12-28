@@ -165,6 +165,7 @@ def test_help_inventory_has_each_builtin_exactly_once_and_is_read_only():
         "/status",
         "/help",
         "/skills",
+        "/mcp",
         "/resume",
         "/config",
         "/permissions",

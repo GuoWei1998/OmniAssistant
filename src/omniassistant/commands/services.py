@@ -28,6 +28,8 @@ class CommandServices(Protocol):
 
     def skills(self) -> dict: ...
 
+    def mcp(self) -> dict: ...
+
     def permissions(self, mode: RunMode) -> dict: ...
 
     def context_usage(
@@ -50,6 +52,9 @@ class RuntimeCommandServices:
     @property
     def running(self) -> bool:
         return self._runtime.state.select(lambda view: view.status == "running")
+
+    def mcp(self) -> dict:
+        return {"tools": self._runtime.registry.sources()}
 
     def skills(self) -> dict:
         return self._runtime.skill_catalog.describe()

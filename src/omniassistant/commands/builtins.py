@@ -12,6 +12,7 @@ def builtin_registry() -> CommandRegistry:
         ("status", "Show session and runtime status", "query"),
         ("help", "List available commands", "query"),
         ("skills", "List available Skills and load diagnostics", "query"),
+        ("mcp", "List discovered MCP tools and definition versions", "query"),
         ("config", "Show effective configuration and sources", "query"),
         ("permissions", "Show permission rules and mode", "query"),
         ("exit-plan", "Leave Plan mode without executing a plan", "control"),
@@ -22,7 +23,7 @@ def builtin_registry() -> CommandRegistry:
                 description,
                 f"/{name}",
                 kind,
-                requires_session=name not in ("help", "skills", "config", "new", "exit"),
+                requires_session=name not in ("help", "skills", "mcp", "config", "new", "exit"),
             )
         )
     selector = ParameterSpec("selector")

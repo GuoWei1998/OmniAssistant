@@ -71,6 +71,8 @@ services:
       OMNIASSISTANT_AGENT_ENV_TOKEN: ${OMNIASSISTANT_AGENT_ENV_TOKEN:-}
       OMNIASSISTANT_THINKING: ${OMNIASSISTANT_THINKING:-false}
       OMNIASSISTANT_PERMISSION_RULES: ${OMNIASSISTANT_PERMISSION_RULES:-[]}
+      OMNIASSISTANT_MCP_SERVERS: ${OMNIASSISTANT_MCP_SERVERS:-[]}
+      OMNI_MCP_WEATHER_TOKEN: ${OMNI_MCP_WEATHER_TOKEN:-}
     volumes: [snapshots:/data/snapshots:ro, artifacts:/data/artifacts, journal:/data/private]
     restart: on-failure
   frontend:

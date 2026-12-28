@@ -6,6 +6,7 @@ from omniassistant.application import Application
 from omniassistant.bootstrap import build_engine
 from omniassistant.config import Settings
 from omniassistant.configuration import ConfigService
+from omniassistant.integrations.mcp.tools import register_mcp_tools
 from omniassistant.permissions.service import PermissionService
 from omniassistant.services.api.deepseek import model_capabilities
 from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, http_base, transfer_paths
@@ -92,9 +93,10 @@ async def cli_application(arguments, *, approval, plan_reviewer, observer, provi
 
     provider = _DeferredProvider(provider_factory, settings, resolved.values)
     try:
+        registry = await register_mcp_tools(coding_tools(), settings.mcp_servers)
         runtime = build_engine(
             provider,
-            coding_tools(),
+            registry,
             approval,
             plan_reviewer=plan_reviewer,
             plan_review_timeout_s=None,

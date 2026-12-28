@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from dotenv import dotenv_values
 
 from omniassistant.contracts.permissions import PermissionRule
+from omniassistant.integrations.mcp.config import ServerConfig, load_servers
 
 # Field -> (environment variable, conversion); connection secrets never enter RunConfig.
 RUNTIME_ENV = {
@@ -43,6 +44,7 @@ class Settings:
     run_overrides: tuple[tuple[str, object], ...] = field(default=(), repr=False)
     sources: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     permission_rules: tuple[PermissionRule, ...] = ()
+    mcp_servers: tuple[ServerConfig, ...] = field(default=(), repr=False)
 
     def context_options(self) -> dict:
         return {
@@ -106,6 +108,7 @@ class Settings:
             ),
             sources=tuple(sources.items()),
             permission_rules=permission_rules,
+            mcp_servers=load_servers(value("OMNIASSISTANT_MCP_SERVERS") or "[]", value),
         )
         # Validate all execution fields even when the caller only asks to describe settings.
         from omniassistant.configuration import ConfigService
