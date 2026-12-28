@@ -309,7 +309,7 @@ Agent env 在首次需要文件或已批准命令时创建沙箱，同一任务�
 | 进度存储只含少量内存状态 | 未投影配置、权限或审批，不应当作完整任务服务 |
 | 扩展机制尚未实现 | 无完整命令规格、动态配置编辑、能力刷新、任务 DAG、子 Agent、MCP/LSP、插件、Hooks或 Remote |
 
-仓库中的 humanizer 是开发文档协作 Skill，产品 Runtime 当前不加载 Skills。命令行斜杠命令由自身分发，Web 不经过这条命令路径。
+仓库中的 humanizer 可由 CLI 显式选择为任务 Skill。Web 不加载服务器个人 Skills，也不经过 CLI 斜杠命令路径。
 
 ## 8. 详细设计
 
@@ -476,7 +476,7 @@ CLI 普通文本和 `--json` 展示使用同一份结果。单次命令的 JSON 
 
 | 宿主 | 输入与支持范围 |
 | --- | --- |
-| CLI | 支持注册表中的 14 条斜杠命令、Plan 交互及指定版本确认；任务执行期间不接收新命令，通过终端中断取消 |
+| CLI | 支持注册表中的斜杠命令、Plan 交互及指定版本确认；任务执行期间不接收新命令，通过终端中断取消 |
 | Web | 使用现有 HTTP 操作及类型化任务、压缩请求；聊天文本不解释为 CLI 命令，Plan 入口关闭 |
 | 评测 | 直接提交类型化任务，使用评测配置与权限，不接入交互命令 |
 
@@ -504,13 +504,68 @@ CLI 普通文本和 `--json` 展示使用同一份结果。单次命令的 JSON 
 
 功能：准备模型有效输入，管理预算、旧工具结果清理与历史摘要。
 
-当前为部分实现。ContextManager 组合指令、工具与历史，估算输入并以实际用量校准，按“清理 → 摘要 → 一次受控溢出恢复”处理。手动压缩共用会话写锁、模型网关和用量汇总，不进入普通工具循环。
+ContextManager 组合系统指令、环境说明、项目规则、已选 Skill、工具和历史，按来源报告预算占用，支持工具结果清理、历史摘要和一次受控溢出恢复。ContextProvider 负责提供来源内容，任务快照固定正文与版本。
 
-清理与压缩先写转换日志，再改变有效历史，保留工具调用组边界。预算、失败处理及长期记忆范围见第 4.3、5.2 节。摘要辅助逻辑位于 compaction 模块，尚未拆成原方案中的独立 CompactionManager 服务。
+##### 职责与调用架构
 
-带来源、范围、信任与版本的 ContextProvider，以及 Profile、Skills 等统一 Prompt 组合待实现。当前 AGENTS.md 记忆与会话恢复日志分别维护，不能互相替代。
+ContextProvider 提供一类上下文，ContextAssembler 汇集来源并生成任务快照，ContextManager 负责实际模型输入及预算。Skill 的解析和选择由第 8.4.3 节负责；清理与摘要继续复用现有实现。
 
-代码入口：[ContextManager](../../src/omniassistant/context/__init__.py)、[PromptComposer](../../src/omniassistant/context/prompt_composer.py)、[摘要逻辑](../../src/omniassistant/context/compaction.py)。
+```mermaid
+flowchart TD
+    Startup[宿主启动与装配] --> Providers[注册 ContextProvider]
+    Startup --> Catalog[SkillCatalog：解析、索引与版本]
+    Input[用户问题与显式 Skill 选择] --> App[Application：生成任务请求]
+    App --> Engine[QueryEngine：开始任务]
+
+    Providers --> Assembly[ContextAssembler：组装本次上下文]
+    Catalog --> Selection[SkillSelection：校验选择]
+    Engine --> Selection
+    Selection --> Assembly
+    System[系统与模式指令] --> Assembly
+    Rules[全局及项目规则] --> Assembly
+    Env[执行环境与可用工具说明] --> Assembly
+
+    Assembly --> Snapshot[RunContextSnapshot：来源、正文与版本]
+    Snapshot --> Context[ContextManager：预算、清理与摘要]
+    History[会话历史与当前问题] --> Context
+    Context --> Request[ModelRequest]
+    Request --> Loop[现有模型工具循环]
+    Loop --> Permission[现有权限、审批与 Workspace]
+    Snapshot --> Journal[会话记录与私有上下文快照]
+```
+
+##### 来源与生效时间
+
+| 来源 | 内容与边界 |
+| --- | --- |
+| 系统指令 | 宿主提供的行为约束及 Plan / Execute 说明 |
+| 全局和项目规则 | 现有 AGENTS.md；项目规则优先于全局规则，不能覆盖系统约束与权限 |
+| 环境与能力说明 | 由实际 Workspace、模式和可用工具生成，不采信 Skill 对环境能力的声明 |
+| 已选 Skill | 本次任务的方法指导，保留来源与版本，不新增工具或授权 |
+| 会话历史与摘要 | 由会话维护，作为消息加入请求，不复制到 Provider 状态中 |
+
+上下文片段包含来源标识、类别、位置、作用范围、内容指纹和正文；类别与标识共同区分来源，避免同名规则与 Skill 冲突。来源类别不提高项目文件或 Skill 的指令权限。
+
+宿主启动时固定 Provider 集合和 Skill 目录；任务开始时加载项目规则、解析选择并固定正文与版本。同一 Run 不重新读取这些文件。Plan / Execute 切换时，根据可信状态重新生成模式指令和工具说明，其余来源保持固定。后续任务可重新加载项目规则；Skill 目录更新通过重启生效，不做热更新。
+
+普通任务与 Plan 均按任务边界固定规则。文件变化检查与模型输入分开：Plan 确认和首次修改前仍核验当前规则及 Skill 版本，变化时使计划失效，不替换正文后沿用旧批准。
+
+##### 预算、清理与摘要
+
+- 展开的规则和 Skill 与系统指令、工具、历史一起计入预算，报告按来源及 Skill 列出占用；估算与实际用量校准沿用现有规则。
+- 首次模型请求前检查固定上下文是否能装入输入硬限。规则和已选 Skill 本身超限时明确失败，不截断正文或静默删除已选 Skill。
+- 总输入达到阈值时，先清理旧工具结果，再摘要完整历史组；每次请求和摘要辅助请求都检查实际输入预算。压缩历史不会移除任务固定指令。
+- 清理和压缩先追加会话日志，再改变有效历史，保留工具调用组边界。手动压缩共用写锁、模型网关和用量汇总，不进入普通工具循环。
+
+预算及失败规则见第 4.3、5.2 节。CompactionManager 的职责由现有 compaction 模块承担，不为类名另建执行链路。AGENTS.md 是用户维护的长期规则，会话摘要和日志用于历史管理，三者用途不同。
+
+##### 记录与验证
+
+Journal 的 started 记录内嵌带版本、内容指纹和正文的上下文快照；run.started 保存请求选择及来源清单，context.skills_applied 记录实际模型请求采用的 Skill。Trace 和 Journal 通过快照指纹关联，不另建快照卷。恢复时校验快照完整性，不自动执行工具；新任务重新组装，旧记录缺少快照时按无 Skill 处理。
+
+验证覆盖来源优先级、任务内版本固定、模式切换、分来源预算、压缩后指导仍生效，以及 Plan 依赖变化和旧日志兼容。实现涉及契约、context、QueryEngine、PlanWorkflow、宿主装配及会话记录，不改写已有模型工具循环。
+
+实现入口：[上下文契约](../../src/omniassistant/contracts/context.py)、[Provider 与组装](../../src/omniassistant/context/providers.py)、[ContextManager](../../src/omniassistant/context/__init__.py)、[PromptComposer](../../src/omniassistant/context/prompt_composer.py)及[摘要逻辑](../../src/omniassistant/context/compaction.py)。
 
 #### 8.3.4 状态投影：StateStore / Reducers / Selectors
 
@@ -869,7 +924,55 @@ OMNI_WORKSPACE_DOCKER_TEST=1 uv run pytest -q tests/test_workspaces.py -k real_d
 
 #### 8.4.3 Skills
 
-待实现。职责占位：解析 Skill 定义、建立索引、按需展开提示，接入命令或受控子 Agent。仓库开发所用 humanizer 不属于产品 Runtime 的 Skill 加载能力。
+Skill 是可显式选择的任务指导，由 SKILL.md 的元数据和正文组成。用户选择后，正文通过 SkillContextProvider 进入本次任务；仓库中的 humanizer 可直接作为项目 Skill 使用。
+
+##### 解析、索引与展开
+
+| 模块 | 职责 |
+| --- | --- |
+| 解析器 parse_skill | 使用 PyYAML 安全加载器解析元数据，拒绝重复键、锚点、别名和可执行标签；校验名称、说明及正文 |
+| SkillCatalog | 从宿主允许的根目录建立索引，保存来源、名称、说明、正文及内容指纹；启动后冻结 |
+| SkillCatalog.select | 将用户选择解析为确切标识与版本，拒绝歧义、重复选择和超量选择 |
+| SkillContextProvider | 按选择顺序将固定正文提供给 ContextAssembler，预算与记录规则见第 8.3.3 节 |
+
+标识包含来源，例如 project:humanizer。同一来源内重名时报错；跨来源同名不静默覆盖，使用短名称有歧义时要求完整标识。解析失败、内容超限或路径越出允许根目录的条目不进入可用索引，并保留可查询诊断；显式选择这些条目时在模型执行前报错。
+
+启动时读取并保存受限大小的正文，未选中的正文不进入模型输入。“按需展开”指只注入已选正文，不在任务中实时读取磁盘。默认单文件上限 64 KiB、目录总加载量 1 MiB、目录条目 128、每任务选择 8 个。可信宿主可通过 SkillLimits 调整；目录总量或条目超限时整个目录不可用，不发布不完整索引。
+
+首版仅展开 SKILL.md，不递归加载附带文件，不自动运行脚本。模型读取附带材料或执行命令时，继续经过现有工具、路径检查、预算和审批；新增材料是工具结果，不隐式替换固定的 Skill 正文。
+
+##### 选择入口与宿主边界
+
+支持共享 Runtime 和 CLI 显式选择；不做模型自动匹配、子 Agent、插件安装或动态刷新。
+
+| 宿主 | 支持范围 |
+| --- | --- |
+| CLI | 启动时扫描项目 skills 子目录下的 SKILL.md；/skills 查询目录，--skill 可重复指定选择；不自动扫描个人目录 |
+| Web | 保留现有任务入口，使用空目录与空选择，不读取服务器个人目录 |
+| 评测 | 默认使用空目录与空选择；适配器可通过共享 Runtime 接口注入固定目录和选择 |
+
+任务请求显式携带 Skill 标识列表，默认空列表；查询目录不调用模型。选择仅对本次任务生效，不作为新的会话默认值；启动参数声明的默认选择由宿主在每次提交时明确传入。宿主负责界面与参数，Runtime 负责解析、快照和执行前校验。
+
+CLI 用法：
+
+```sh
+uv run omniassistant --execution local --workspace ./ /skills
+uv run omniassistant --execution local --workspace ./ --skill project:humanizer "润色 README.md，保留技术事实"
+```
+
+--skill 在 REPL 每次提交时显式传入，也用于 /compact 和 /approve-plan；确认计划时须保持相同的 Skill 选择。修改 Skill 后重启 CLI 才加载新正文。
+
+例如选择 project:humanizer 处理“润色 README.md”时，Runtime 注入其固定正文，模型读取并修改文件，文件写入仍需原有审批。记录应区分用户请求选择、成功加载和实际发送给模型的 Skill，不能仅凭提交参数声称已经使用。
+
+##### 权限、恢复与验收
+
+Skill 不能修改系统指令、RunConfig、工具注册表、权限或审批策略；元数据和正文中的相关声明不产生授权。Plan 中即使 Skill 要求写入或执行命令，也由执行层拒绝。
+
+计划依赖包含所选 Skill 标识、顺序和内容版本；确认或首次修改前发现变化时使计划失效。崩溃恢复只重放选择与快照记录，不恢复旧批准、不自动执行 Skill 脚本。历史缺少快照时不按同名文件补造旧正文。
+
+验收包括：选中的 Skill 进入真实模型请求并指导任务；日志能核对实际使用版本；未选正文不占用模型预算；格式、重名、路径及超限错误明确；任务中修改文件不改变已固定正文；Skill 无法绕过 Plan、权限和总预算。
+
+实现入口：[Skill 目录与解析](../../src/omniassistant/skills/catalog.py)、[Provider](../../src/omniassistant/context/providers.py)、[任务请求](../../src/omniassistant/contracts/requests.py)及 [CLI 装配](../../src/omniassistant/entrypoints/cli_bootstrap.py)。测试入口：[test_skills.py](../../tests/test_skills.py)、[test_context_sources.py](../../tests/test_context_sources.py)和 [test_skill_cli.py](../../tests/test_skill_cli.py)。
 
 #### 8.4.4 Plugins
 

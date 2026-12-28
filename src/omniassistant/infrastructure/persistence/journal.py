@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 
+from omniassistant.contracts.context import RunContextSnapshot
 from omniassistant.contracts.messages import Message, ToolCall, Usage
 from omniassistant.contracts.modes import ModeState
 from omniassistant.contracts.plans import decode_plan
@@ -95,6 +96,8 @@ class JournalRepository:
     def apply(session, record):
         kind = record["type"]
         if kind == "started":
+            raw = record.get("context_snapshot")
+            session.context_snapshot = RunContextSnapshot.decode(raw) if raw is not None else None
             session.last_mode = record.get("mode", "execute")
             session.run_sequence += 1
             session.model = record["model"]

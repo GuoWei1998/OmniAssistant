@@ -21,6 +21,12 @@ class ContextLimitError(Exception):
     """The estimated input and output reserve exceed the configured window."""
 
 
+class ContextSourceError(ValueError):
+    """A required context source could not be read; no tool outcome is in doubt."""
+
+    code = "context_source_unavailable"
+
+
 class EventLogError(Exception):
     """Execution must stop because its audit trail cannot be written."""
 

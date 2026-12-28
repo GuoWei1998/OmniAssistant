@@ -18,6 +18,7 @@ from omniassistant.contracts.requests import CompactIntent, ConfirmPlanIntent, T
 from omniassistant.contracts.runs import ResolvedConfig, RunResult
 from omniassistant.runtime.query_engine import QueryEngine
 from omniassistant.sessions.transcript import Session
+from omniassistant.skills import SkillError
 
 
 async def execute(
@@ -44,6 +45,7 @@ class Application:
         host: CommandHost = "cli",
         initial_mode: RunMode | None = None,
         prepare_execution: Callable[[], None] | None = None,
+        default_skills: tuple[str, ...] = (),
     ):
         if initial_mode is not None:
             validate_mode(initial_mode)
@@ -52,6 +54,7 @@ class Application:
         self.environment = environment
         self.host = host
         self.services = RuntimeCommandServices(engine)
+        self.default_skills = default_skills
         self._initial_mode = initial_mode
         self._mode_override = initial_mode
         self._prepare_execution = prepare_execution
@@ -101,6 +104,7 @@ class Application:
                         self.mode(session),
                         self.environment,
                         self.host,
+                        self.default_skills,
                     ),
                 )
                 if result.mode_changed:
@@ -112,7 +116,16 @@ class Application:
                 intent = ConfirmPlanIntent(request.arguments.plan, self.configuration.values)
             else:
                 raise CommandError("unavailable_state", request.name, "No execution route.")
-        intent = replace(intent, configuration=self.configuration)
+        intent = replace(intent, configuration=self.configuration, skills=self.default_skills)
+        try:
+            self.engine.skill_catalog.select(intent.skills)
+        except SkillError as error:
+            raise CommandError(
+                "invalid_arguments",
+                request.name if request else "--skill",
+                str(error),
+                reason=error.code,
+            ) from error
         if self._prepare_execution is not None:
             self._prepare_execution()
         result = await execute(self.engine, session, intent)

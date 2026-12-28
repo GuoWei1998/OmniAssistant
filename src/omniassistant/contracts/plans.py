@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Literal
 
+from omniassistant.contracts.context import validate_skill_ids
+
 
 def is_digest(value):
     return (
@@ -94,9 +96,11 @@ class PlanVersion:
     reason: str | None = None
     execution_run_id: str | None = None
     execution_revision: int | None = None
+    skills: tuple[str, ...] = ()
 
     def __post_init__(self):
         PlanRef(self.plan_id, self.version)
+        validate_skill_ids(self.skills)
         if (
             not isinstance(self.text, str)
             or not self.text.strip()
@@ -137,10 +141,13 @@ class PlanVersion:
 
 
 def decode_plan(raw: dict) -> PlanVersion:
+    if type(raw.get("skills", ())) not in (list, tuple):
+        raise ValueError("Invalid saved Skill selection.")
     inputs = raw["inputs"]
     plan = PlanVersion(
         **{
             **raw,
+            "skills": tuple(raw.get("skills", ())),
             "inputs": PlanInputs(
                 workspace=inputs["workspace"],
                 reads=tuple(tuple(pair) for pair in inputs["reads"]),

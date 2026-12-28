@@ -26,10 +26,12 @@ class CommandServices(Protocol):
 
     def status(self) -> dict: ...
 
+    def skills(self) -> dict: ...
+
     def permissions(self, mode: RunMode) -> dict: ...
 
     def context_usage(
-        self, session: Session, config: RunConfig, environment: str, mode: RunMode
+        self, session: Session, config: RunConfig, environment: str, mode: RunMode, *, skills=()
     ) -> dict: ...
 
     def set_mode(self, session: Session, mode: RunMode): ...
@@ -49,14 +51,17 @@ class RuntimeCommandServices:
     def running(self) -> bool:
         return self._runtime.state.select(lambda view: view.status == "running")
 
+    def skills(self) -> dict:
+        return self._runtime.skill_catalog.describe()
+
     def status(self) -> dict:
         return self._runtime.state.select(asdict)
 
     def permissions(self, mode: RunMode) -> dict:
         return self._runtime.permissions.snapshot(mode=mode)
 
-    def context_usage(self, session, config, environment, mode) -> dict:
-        context = self._runtime.context(session, config, environment, mode=mode)
+    def context_usage(self, session, config, environment, mode, *, skills=()) -> dict:
+        context = self._runtime.context(session, config, environment, mode=mode, skills=skills)
         tools = tuple(
             tool for tool in self._runtime.registry.schemas() if tool_available(mode, tool.name)
         )

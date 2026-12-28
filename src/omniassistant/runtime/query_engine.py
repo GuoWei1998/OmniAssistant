@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from omniassistant.context import ContextManager
-from omniassistant.context.instructions import load_instructions
+from omniassistant.context.providers import ContextAssembler, RulesProvider
 from omniassistant.contracts.messages import ModelProvider, Usage
 from omniassistant.contracts.modes import RunMode, tool_available
 from omniassistant.contracts.permissions import PermissionRule
@@ -17,6 +17,7 @@ from omniassistant.contracts.runs import ResolvedConfig, RunConfig, RunResult
 from omniassistant.contracts.workspace import ExecutionWorkspace
 from omniassistant.errors import (
     ContextLimitError,
+    ContextSourceError,
     EventLogError,
     ExecutionError,
     ModelError,
@@ -34,6 +35,7 @@ from omniassistant.services.workspace.phased import PhasedWorkspace
 from omniassistant.services.workspace.plan_inputs import ConfirmedPlanWorkspace, PlanningWorkspace
 from omniassistant.sessions.service import SessionRepository, SessionWrite
 from omniassistant.sessions.transcript import Session
+from omniassistant.skills import SkillCatalog, SkillError
 from omniassistant.state.store import StateStore
 from omniassistant.tools.base import ToolRegistry
 from omniassistant.tools.executor import ToolExecutor
@@ -58,8 +60,17 @@ class QueryEngine:
         approval_timeout_s: float = 300,
         plan_reviewer=None,
         plan_review_timeout_s: float | None = 300,
+        skill_catalog: SkillCatalog | None = None,
+        context_providers: tuple | None = None,
     ):
         self.include_global_instructions = include_global_instructions
+        self.skill_catalog = skill_catalog if skill_catalog is not None else SkillCatalog()
+        self.context_assembler = ContextAssembler(
+            tuple(context_providers)
+            if context_providers is not None
+            else (RulesProvider(include_global_instructions),),
+            self.skill_catalog,
+        )
         self.run_directory = run_directory
         self.session_directory = session_directory
         self.repository_factory = repository_factory
@@ -87,18 +98,36 @@ class QueryEngine:
         self.state = StateStore()
         self._active: tuple[str, asyncio.Task] | None = None
 
-    def context(self, session, config, environment, *, mode: RunMode = "execute"):
-        if session.instructions is None:
-            session.instructions = load_instructions(
-                session.workspace, self.include_global_instructions
-            )
+    def context(self, session, config, environment, *, mode: RunMode = "execute", skills=()):
+        if self._active is None or session.context_snapshot is None:
+            snapshot = self.context_assembler.assemble(session.workspace, skills)
+            if self._active is not None:
+                session.context_snapshot = snapshot
+        else:
+            snapshot = session.context_snapshot
+        session.instructions = snapshot.instructions()
         return ContextManager(
             session.workspace,
             min(self.provider.capabilities(config.model).context_window, config.context_window),
             environment=environment,
             session=session,
             mode=mode,
+            snapshot=snapshot,
         )
+
+    def current_instructions(self, session):
+        """Verification reads fresh sources without replacing the fixed model input."""
+        ids = (
+            tuple(b.source_id for b in session.context_snapshot.skills)
+            if session.context_snapshot
+            else ()
+        )
+        try:
+            return self.context_assembler.assemble(
+                session.workspace, ids, verify=True
+            ).instructions()
+        except (SkillError, ContextLimitError, ContextSourceError, OSError):
+            return "[Context sources changed or became unavailable.]"
 
     def cancel(self, run_id: str) -> bool:
         if self._active is None or self._active[0] != run_id:
@@ -120,11 +149,18 @@ class QueryEngine:
             intent.configuration,
             intent.permission_rules,
             intent.mode,
+            skills=intent.skills,
         )
 
     async def compact(self, session: Session, intent: CompactIntent) -> RunResult:
         return await self._execute(
-            session, "", intent.config, intent.run_id, intent.focus, intent.configuration
+            session,
+            "",
+            intent.config,
+            intent.run_id,
+            intent.focus,
+            intent.configuration,
+            skills=intent.skills,
         )
 
     async def confirm_plan(self, session: Session, intent: ConfirmPlanIntent) -> RunResult:
@@ -137,6 +173,7 @@ class QueryEngine:
             intent.configuration,
             intent.permission_rules,
             confirmation=intent.plan,
+            skills=intent.skills,
         )
 
     def set_mode(self, session, mode):
@@ -213,6 +250,7 @@ class QueryEngine:
         permission_rules: tuple[PermissionRule, ...] = (),
         mode: RunMode = "execute",
         confirmation: PlanRef | None = None,
+        skills: tuple[str, ...] = (),
     ) -> RunResult:
         configuration = configuration or ResolvedConfig.supplied(config)
         if configuration.values != config:
@@ -225,6 +263,7 @@ class QueryEngine:
             raise ValueError("Task must not be empty.")
         if session.model is not None and session.model != config.model:
             raise ValueError("Start a new session to change the model.")
+        self.skill_catalog.select(skills)
         capabilities = self.provider.capabilities(config.model)
         if not capabilities.native_tool_calling:
             raise ValueError(f"Unsupported tool-calling model: {config.model}")
@@ -265,14 +304,16 @@ class QueryEngine:
         assert task_handle is not None
         self._active = (run_id, task_handle)
         try:
+            snapshot = self.context_assembler.assemble(session.workspace, skills)
+            session.context_snapshot = snapshot
+            session.instructions = snapshot.instructions()
+            session.last_estimate = None
             sink = self.sink_factory(path)
             events = RunEvents(sink, session.session_id, run_id, self._observe)
             journal = SessionWrite(store, session)
             execution = self.execution_factory(session, events)
             if confirmation is not None:
-                instructions = load_instructions(
-                    session.workspace, self.include_global_instructions
-                )
+                instructions = self.current_instructions(session)
                 plan = await PlanService.claim(
                     session,
                     journal,
@@ -283,7 +324,6 @@ class QueryEngine:
                     config,
                     self.permissions.snapshot(permission_rules),
                 )
-                session.instructions = instructions
                 task = (
                     f"Execute confirmed plan {plan.plan_id} version {plan.version}.\n"
                     f"Tool permissions and approvals still apply.\n\n{plan.text}"
@@ -297,7 +337,7 @@ class QueryEngine:
                             journal,
                             plan,
                             input_workspace,
-                            load_instructions(session.workspace, self.include_global_instructions),
+                            self.current_instructions(session),
                             config,
                             self.permissions.snapshot(permission_rules),
                             executing=True,
@@ -334,9 +374,12 @@ class QueryEngine:
             if mode == "plan":
                 if workflow is None:
                     execution = PlanningWorkspace(execution)
-                session.instructions = load_instructions(
-                    session.workspace, self.include_global_instructions
-                )
+            context = self.context(session, config, execution.label, mode=mode)
+            context.plan_controls = workflow is not None
+            tools = tuple(
+                tool for tool in self.registry.schemas() if tool_available(mode, tool.name)
+            )
+            recorded_snapshot = context.snapshot_with_runtime(tools)
             events.emit(
                 "run.started",
                 {
@@ -349,6 +392,8 @@ class QueryEngine:
                     "mode": mode,
                     "confirmed_plan": asdict(confirmation) if confirmation else None,
                     "environment": execution.label,
+                    "skills_requested": list(skills),
+                    "context": recorded_snapshot.manifest(),
                 },
             )
             executor = ToolScheduler(
@@ -363,17 +408,13 @@ class QueryEngine:
                 ),
                 workflow=workflow,
             )
-            context = self.context(session, config, execution.label, mode=mode)
-            context.plan_controls = workflow is not None
-            tools = tuple(
-                tool for tool in self.registry.schemas() if tool_available(mode, tool.name)
-            )
             history = journal.start(
                 run_id,
                 config.model,
                 task if compact_focus is None else None,
                 configuration=configuration.snapshot(),
                 mode=mode,
+                context_snapshot=recorded_snapshot.encode(),
             )
             run_started = True
             if confirmation is not None and self.plan_reviewer is not None:
@@ -383,6 +424,17 @@ class QueryEngine:
             record = journal.record
 
             async def complete(request):
+                if snapshot.skills:
+                    events.emit(
+                        "context.skills_applied",
+                        {
+                            "skills": [
+                                {"id": b.source_id, "digest": b.digest} for b in snapshot.skills
+                            ],
+                            "snapshot": recorded_snapshot.digest,
+                        },
+                        state.step or None,
+                    )
                 response = await self.gateway.complete(request, config, events, state.step or None)
                 state.add_usage(response.usage)
                 return response
@@ -449,6 +501,8 @@ class QueryEngine:
             status, reason = "cancelled", "user_cancelled"
         except ContextLimitError as error:
             status, reason, error_message = "limited", "context_budget", str(error)
+        except ContextSourceError as error:
+            status, reason, error_message = "failed", error.code, str(error)
         except ModelError as error:
             status = "limited" if error.code == "context_budget" else "failed"
             reason, error_message = error.code, str(error)

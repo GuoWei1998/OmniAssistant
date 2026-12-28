@@ -8,7 +8,12 @@ version = "0.5.0.dev0"
 description = "An extensible personal AI assistant, starting with a coding agent CLI."
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["httpx>=0.28,<1", "jsonschema>=4.23,<5", "python-dotenv>=1,<2"]
+dependencies = [
+    "httpx>=0.28,<1",
+    "jsonschema>=4.23,<5",
+    "python-dotenv>=1,<2",
+    "pyyaml>=6.0,<7",
+]
 
 [project.scripts]
 omniassistant = "omniassistant.entrypoints.cli:main"

@@ -6,7 +6,6 @@ from dataclasses import asdict, replace
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from omniassistant.context.instructions import load_instructions
 from omniassistant.contracts.messages import Message, ToolSchema
 from omniassistant.contracts.modes import ModeState, tool_available
 from omniassistant.contracts.plan_review import PlanReviewDecision, PlanReviewRequest
@@ -134,7 +133,7 @@ class PlanWorkflow:
         )
 
     def instructions(self):
-        return load_instructions(self.session.workspace, self.engine.include_global_instructions)
+        return self.engine.current_instructions(self.session)
 
     def permissions(self):
         return self.engine.permissions.snapshot(self.rules)
@@ -182,7 +181,6 @@ class PlanWorkflow:
             self.previous = self.mode
             PlanService.supersede(self.session, self.journal)
             self.planner = None
-            self.session.instructions = self.instructions()
             self.change("plan")
             self.message(
                 "Entered Plan mode. Read/search only. Submit the completed plan with ExitPlanMode."

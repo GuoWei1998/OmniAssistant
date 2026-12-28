@@ -277,6 +277,13 @@ def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="A coding agent for trusted local repositories.")
     result.add_argument("task", nargs="?", help="Task text; omit for an interactive session")
     result.add_argument("--workspace", type=Path, default=Path.cwd())
+    result.add_argument(
+        "--skill",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="Select a startup-frozen Skill for each task (repeatable)",
+    )
     result.add_argument("--resume", metavar="ID|last", help="Resume a saved workspace session")
     result.add_argument("--env-file", default=".env", help="Explicit local dotenv file")
     result.add_argument("--model", help="DeepSeek model ID")

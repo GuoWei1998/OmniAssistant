@@ -176,7 +176,7 @@ def test_repeated_manual_compaction_keeps_original_words(tmp_path):
     assert sum("originals" in m.provider_state for m in session.history) == 1
 
 
-def test_instruction_scope_and_session_lifetime(tmp_path, monkeypatch):
+def test_instruction_scope_and_run_lifetime(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     global_file = tmp_path / "home/.omniassistant/AGENTS.md"
     global_file.parent.mkdir(parents=True)
@@ -190,7 +190,8 @@ def test_instruction_scope_and_session_lifetime(tmp_path, monkeypatch):
     run(agent.submit(session, TaskIntent("first", RunConfig())))
     project.write_text("updated instruction")
     run(agent.submit(session, TaskIntent("second", RunConfig())))
-    assert "project convention" in agent.provider.requests[-1].messages[0].content
+    assert "updated instruction" in agent.provider.requests[-1].messages[0].content
+    assert "project convention" in agent.provider.requests[0].messages[0].content
     restored = store(tmp_path).load(tmp_path, "last")
     agent.context(restored, RunConfig(), "local")
     assert "updated instruction" in restored.instructions

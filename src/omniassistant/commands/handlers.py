@@ -8,8 +8,10 @@ from omniassistant.commands.services import CommandServices, public_plan
 from omniassistant.contracts.commands import CommandData, CommandError, CommandHost, CommandRequest
 from omniassistant.contracts.modes import RunMode
 from omniassistant.contracts.runs import ResolvedConfig
+from omniassistant.errors import ContextLimitError, ContextSourceError
 from omniassistant.plans import PlanError
 from omniassistant.sessions.transcript import Session
+from omniassistant.skills import SkillError
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,7 @@ class CommandContext:
     mode: RunMode
     environment: str
     host: CommandHost = "cli"
+    skills: tuple[str, ...] = ()
 
 
 def _help(request, context):
@@ -28,6 +31,10 @@ def _help(request, context):
         for spec in BUILTIN_COMMANDS.specs(context.host)
     ]
     return CommandData(request.name, {"commands": commands})
+
+
+def _skills(request, context):
+    return CommandData(request.name, context.services.skills())
 
 
 def _config(request, context):
@@ -56,6 +63,9 @@ def _status(request, context):
         phase=session.control_state.phase if session.control_state else None,
         execution_environment=context.environment,
         configuration=context.configuration.snapshot(),
+        skills=[{"id": b.source_id, "digest": b.digest} for b in session.context_snapshot.skills]
+        if session.context_snapshot
+        else [],
         plan=public_plan(latest, include_text=False)
         if latest and latest.owner_id == session.user_id
         else None,
@@ -67,7 +77,11 @@ def _context(request, context):
     return CommandData(
         request.name,
         context.services.context_usage(
-            context.session, context.configuration.values, context.environment, context.mode
+            context.session,
+            context.configuration.values,
+            context.environment,
+            context.mode,
+            skills=context.skills,
         ),
     )
 
@@ -121,6 +135,7 @@ def _required_plan(request):
 HANDLERS = MappingProxyType(
     {
         "/help": _help,
+        "/skills": _skills,
         "/config": _config,
         "/permissions": _permissions,
         "/status": _status,
@@ -148,6 +163,17 @@ def handle_command(request: CommandRequest, context: CommandContext) -> CommandD
         )
     try:
         return handler(request, context)
+    except SkillError as error:
+        raise CommandError(
+            "invalid_arguments", request.name, str(error), reason=error.code
+        ) from error
+    except (ContextLimitError, ContextSourceError) as error:
+        raise CommandError(
+            "unavailable_state",
+            request.name,
+            str(error),
+            reason=getattr(error, "code", "context_budget"),
+        ) from error
     except PlanError as error:
         code = "invalid_arguments" if error.code == "plan_invalid_text" else "unavailable_state"
         raise CommandError(code, request.name, str(error), spec.usage, reason=error.code) from error

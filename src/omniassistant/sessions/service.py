@@ -33,6 +33,7 @@ class SessionWrite:
         *,
         configuration: dict | None = None,
         mode: RunMode = "execute",
+        context_snapshot: dict | None = None,
     ) -> list[Message]:
         validate_mode(mode)
         session = self.session
@@ -46,6 +47,7 @@ class SessionWrite:
             run_id=run_id,
             model=model,
             mode=mode,
+            **({"context_snapshot": context_snapshot} if context_snapshot is not None else {}),
             **({"configuration": configuration} if configuration is not None else {}),
             messages=[asdict(message) for message in [*initial, *additions]],
         )

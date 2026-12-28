@@ -49,15 +49,16 @@ after planning; do not enter execution or claim the plan has been approved.
 
 
 def compose_prompt(
-    workspace: Path, environment: str, *, mode: RunMode = "execute", plan_controls: bool = False
+    workspace: Path,
+    environment: str,
+    *,
+    mode: RunMode = "execute",
+    plan_controls: bool = False,
+    include_environment: bool = True,
 ) -> str:
     validate_mode(mode)
     if mode == "plan":
-        location = (
-            f"Local workspace: {workspace}"
-            if environment == "local"
-            else "Read the input files in this run's sandbox or evaluation workspace."
-        )
+        location = environment_prompt(workspace, environment, mode) if include_environment else ""
         prompt = PLAN_PROMPT
         if plan_controls:
             prompt = prompt.replace(
@@ -93,6 +94,19 @@ def compose_prompt(
             "editing. Plan controls end the current tool batch; request "
             "subsequent operations in a new step.\n"
         )
+    if include_environment:
+        prompt += environment_prompt(workspace, environment, mode)
+    return prompt + "\nCurrent run mode: EXECUTE. Follow the configured tool permission rules.\n"
+
+
+def environment_prompt(workspace: Path, environment: str, mode: RunMode = "execute") -> str:
+    if mode == "plan":
+        return (
+            f"Local workspace: {workspace}"
+            if environment == "local"
+            else "Read the input files in this run's sandbox or evaluation workspace."
+        )
+    prompt = ""
     if environment == "local":
         prompt += (
             f"\nWorkspace: {workspace}\nCommands run on the host, without sandbox isolation.\n"
@@ -115,4 +129,4 @@ def compose_prompt(
             "instead of many small overlapping probes. "
             "Sandbox changes are temporary. The client manages file exports.\n"
         )
-    return prompt + "\nCurrent run mode: EXECUTE. Follow the configured tool permission rules.\n"
+    return prompt

@@ -68,6 +68,9 @@ class PlanService:
             digest([asdict(message) for message in session.history]),
             status="invalidated" if inputs.error else "pending",
             reason=inputs.error,
+            skills=tuple(b.source_id for b in session.context_snapshot.skills)
+            if session.context_snapshot
+            else (),
         )
         return cls.save(session, journal, plan)
 

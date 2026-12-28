@@ -1,13 +1,13 @@
 """Build request snapshots without silently discarding conversation history."""
 
 import copy
-import json
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from omniassistant.context import compaction, pruning
 from omniassistant.context.budget import Budget, estimate, message_size, tail_start
-from omniassistant.context.prompt_composer import compose_prompt
+from omniassistant.context.providers import HostContextProvider
+from omniassistant.contracts.context import ContextBlock, RunContextSnapshot
 from omniassistant.contracts.messages import Message, ModelRequest
 from omniassistant.contracts.modes import RunMode, validate_mode
 from omniassistant.errors import ContextLimitError, ModelError
@@ -23,6 +23,7 @@ class ContextManager:
         environment: str = "local",
         session: Session | None = None,
         mode: RunMode = "execute",
+        snapshot: RunContextSnapshot | None = None,
     ):
         validate_mode(mode)
         self.session = session or Session(workspace)
@@ -31,29 +32,36 @@ class ContextManager:
         self.environment = environment
         self.mode = mode
         self.plan_controls = False
+        self.snapshot = snapshot
+
+    def runtime_blocks(self, tools=()) -> tuple[ContextBlock, ...]:
+        return HostContextProvider(
+            self.environment, self.mode, tuple(tools), self.plan_controls
+        ).load(self.workspace)
 
     def prompt(self, tools=()) -> str:
-        base = compose_prompt(
-            self.workspace, self.environment, mode=self.mode, plan_controls=self.plan_controls
+        return "\n".join(block.content for block in self.runtime_blocks(tools))
+
+    def snapshot_with_runtime(self, tools=()) -> RunContextSnapshot:
+        fixed = self.snapshot.blocks if self.snapshot else ()
+        return RunContextSnapshot((*self.runtime_blocks(tools), *fixed))
+
+    def instructions(self):
+        return (
+            self.snapshot.instructions()
+            if self.snapshot is not None
+            else self.session.instructions or ""
         )
-        capabilities = {
-            "mode": self.mode,
-            "environment": self.environment,
-            "available_tools": [tool.name for tool in tools],
-            "network": "isolated" if self.environment == "evaluation" else "unverified",
-            "authorization": "host permission checks and required approvals still apply",
-        }
-        return base + "\nCurrent host capabilities (for this request): " + json.dumps(capabilities)
 
     def request(self, history, tools, config):
-        system = Message("system", self.prompt(tools) + "\n" + (self.session.instructions or ""))
+        system = Message("system", self.prompt(tools) + "\n" + self.instructions())
         return ModelRequest(config.model, (system, *history), tools, config.max_output_tokens)
 
     def report(self, history, tools, config):
         budget = Budget.for_request(self.context_window, config)
         parts = {
             "system": message_size(Message("system", self.prompt(tools))),
-            "instructions": estimate(self.session.instructions) if self.session.instructions else 0,
+            "instructions": estimate(self.instructions()) if self.instructions() else 0,
             "tools": sum(estimate(asdict(tool)) for tool in tools),
             "summary": 0,
             "history": 0,
@@ -71,6 +79,16 @@ class ContextManager:
             calibration=correction,
             total=raw + correction,
             **asdict(budget),
+            sources=[
+                {
+                    "id": block.source_id,
+                    "kind": block.kind,
+                    "digest": block.digest,
+                    "estimated_tokens": estimate(block.content),
+                }
+                for block in self.snapshot_with_runtime(tools).blocks
+            ],
+            skills=[block.source_id for block in self.snapshot.skills] if self.snapshot else [],
             cache_hit_rate=(
                 usage.cache_hit / usage.input
                 if usage.input and usage.cache_hit is not None
@@ -78,7 +96,14 @@ class ContextManager:
             ),
         )
 
+    def check_fixed(self, tools, config):
+        fixed = message_size(Message("system", self.prompt(tools) + "\n" + self.instructions()))
+        fixed += sum(estimate(asdict(tool)) for tool in tools)
+        if fixed > Budget.for_request(self.context_window, config).hard:
+            raise ContextLimitError("Fixed context and selected Skills exceed the input budget.")
+
     def build(self, history, tools, config):
+        self.check_fixed(tools, config)
         report = self.report(history, tools, config)
         if report["total"] > report["hard"]:
             raise ContextLimitError(
@@ -93,6 +118,7 @@ class ContextManager:
         self, history, tools, config, complete, record, emit, *, reason="threshold", focus=""
     ):
         """Apply journaled edits in order. complete also accounts for summary usage."""
+        self.check_fixed(tools, config)
         report = self.report(history, tools, config)
         before = report["total"]
         limit = min(report["trigger"], report["hard"])
@@ -128,9 +154,13 @@ class ContextManager:
             room = report["window"] - 1024 - self.report(inputs, tools, config)["total"]
             if room <= 0:
                 raise ValueError("Summary input too large.")
-            request = replace(
-                self.request(inputs, tools, config), max_output_tokens=min(8192, room)
-            )
+            request = self.request(inputs, tools, config)
+            actual_estimate = sum(message_size(message) for message in request.messages)
+            actual_estimate += sum(estimate(asdict(tool)) for tool in tools)
+            room = min(room, report["window"] - 1024 - actual_estimate)
+            if room <= 0:
+                raise ValueError("Summary input too large.")
+            request = replace(request, max_output_tokens=min(8192, room))
             response = await complete(request)
             if response.finish_reason != "stop" or response.message.tool_calls:
                 raise ValueError("Incomplete summary or unexpected tool calls.")

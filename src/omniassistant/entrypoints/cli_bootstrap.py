@@ -10,6 +10,7 @@ from omniassistant.permissions.service import PermissionService
 from omniassistant.services.api.deepseek import model_capabilities
 from omniassistant.services.workspace.agent_env import AgentEnvWorkspace, http_base, transfer_paths
 from omniassistant.services.workspace.local import LocalWorkspace
+from omniassistant.skills import SkillCatalog
 from omniassistant.tools import coding_tools
 
 
@@ -100,6 +101,7 @@ async def cli_application(arguments, *, approval, plan_reviewer, observer, provi
             observer=observer,
             execution_factory=execution_factory,
             permissions=PermissionService(host_rules=settings.permission_rules),
+            skill_catalog=SkillCatalog.discover(arguments.workspace.resolve()),
         )
         yield Application(
             runtime,
@@ -107,6 +109,7 @@ async def cli_application(arguments, *, approval, plan_reviewer, observer, provi
             environment,
             initial_mode=arguments.mode,
             prepare_execution=provider.start,
+            default_skills=tuple(arguments.skill),
         )
     finally:
         await provider.aclose()

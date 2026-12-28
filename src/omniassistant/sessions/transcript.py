@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from omniassistant.contracts.context import RunContextSnapshot
 from omniassistant.contracts.messages import Message, Usage
 from omniassistant.contracts.modes import ModeState
 from omniassistant.contracts.plans import PlanVersion
@@ -16,6 +17,7 @@ class Session:
     usable: bool = True
     model: str | None = None
     instructions: str | None = None
+    context_snapshot: RunContextSnapshot | None = None
     last_usage: Usage = field(default_factory=Usage)
     # Input estimate for the last ordinary request, before provider calibration.
     last_estimate: int | None = None
