@@ -20,6 +20,8 @@ SAFE_FIELDS = {
     "context.pruned": ("before", "after"),
     "context.compacted": ("before", "after", "reason"),
     "context.compact_failed": ("before", "after", "reason"),
+    "hook.started": ("hook_id", "event", "call_id"),
+    "hook.finished": ("hook_id", "event", "call_id", "status", "error_code", "duration_ms"),
 }
 
 

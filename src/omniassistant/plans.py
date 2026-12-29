@@ -52,7 +52,19 @@ class PlanService:
             cls.invalidate(session, journal, plan, "context_changed")
 
     @classmethod
-    def propose(cls, session, journal, run_id, text, inputs, instructions, config, permissions):
+    def propose(
+        cls,
+        session,
+        journal,
+        run_id,
+        text,
+        inputs,
+        instructions,
+        config,
+        permissions,
+        *,
+        hooks=None,
+    ):
         previous = cls.latest(session)
         plan = PlanVersion(
             previous.plan_id if previous else uuid4().hex,
@@ -71,6 +83,7 @@ class PlanService:
             skills=tuple(b.source_id for b in session.context_snapshot.skills)
             if session.context_snapshot
             else (),
+            hooks=hooks,
         )
         return cls.save(session, journal, plan)
 
@@ -105,6 +118,7 @@ class PlanService:
         permissions,
         *,
         executing=False,
+        hooks=None,
     ):
         reason = None
         if session.interrupted or not session.usable:
@@ -123,6 +137,8 @@ class PlanService:
             reason = "configuration_changed"
         elif plan.permissions != digest(permissions["rules"]):
             reason = "permissions_changed"
+        elif plan.hooks != hooks:
+            reason = "hooks_changed"
         else:
             from omniassistant.services.workspace.plan_inputs import verify_inputs
 
@@ -150,6 +166,7 @@ class PlanService:
         permissions,
         *,
         same_run=False,
+        hooks=None,
     ):
         plan = cls.select(session, ref)
         if plan.execution_run_id:
@@ -158,7 +175,9 @@ class PlanService:
             )
         if plan.status != "pending":
             raise PlanError("plan_not_pending", f"Plan is {plan.status}; generate a new plan.")
-        await cls.check(session, journal, plan, workspace, instructions, config, permissions)
+        await cls.check(
+            session, journal, plan, workspace, instructions, config, permissions, hooks=hooks
+        )
         # One append binds approval and consumption. A crash cannot make this grant reusable.
         return cls.save(
             session,

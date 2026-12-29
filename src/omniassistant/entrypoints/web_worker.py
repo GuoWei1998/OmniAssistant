@@ -21,6 +21,7 @@ from omniassistant.configuration import ConfigService
 from omniassistant.contracts.plans import PlanRef
 from omniassistant.contracts.requests import CompactIntent, TaskIntent
 from omniassistant.errors import ExecutionError
+from omniassistant.hooks.builtins import builtin_registry
 from omniassistant.infrastructure.persistence.journal import JournalRepository
 from omniassistant.infrastructure.transport.worker_protocol import (
     load_receipt,
@@ -201,6 +202,7 @@ class Job:
             execution_factory=workspace,
             permissions=PermissionService(host_rules=settings.permission_rules),
             approval_timeout_s=self.worker.approval_timeout,
+            hooks=builtin_registry(settings.hooks),
         )
         try:
             await self.check()

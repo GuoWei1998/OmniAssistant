@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from omniassistant.context import ContextManager
 from omniassistant.context.providers import ContextAssembler, RulesProvider
+from omniassistant.contracts.hooks import HookContext
 from omniassistant.contracts.messages import ModelProvider, Usage
 from omniassistant.contracts.modes import RunMode, tool_available
 from omniassistant.contracts.permissions import PermissionRule
@@ -24,6 +25,7 @@ from omniassistant.errors import (
     ToolError,
 )
 from omniassistant.events import EventSink, RunEvents
+from omniassistant.hooks import HookError, HookRegistry, HookRunner
 from omniassistant.permissions.protocol import ApprovalHandler
 from omniassistant.permissions.service import PermissionService
 from omniassistant.plans import PlanError, PlanService
@@ -62,7 +64,9 @@ class QueryEngine:
         plan_review_timeout_s: float | None = 300,
         skill_catalog: SkillCatalog | None = None,
         context_providers: tuple | None = None,
+        hooks: HookRegistry | None = None,
     ):
+        self.hooks = hooks if hooks is not None else HookRegistry()
         self.include_global_instructions = include_global_instructions
         self.skill_catalog = skill_catalog if skill_catalog is not None else SkillCatalog()
         self.context_assembler = ContextAssembler(
@@ -97,6 +101,16 @@ class QueryEngine:
         self.execution_factory = execution_factory
         self.state = StateStore()
         self._active: tuple[str, asyncio.Task] | None = None
+
+    @property
+    def hooks(self):
+        return self._hooks
+
+    @hooks.setter
+    def hooks(self, value):
+        if not isinstance(value, HookRegistry) or getattr(self, "_active", None) is not None:
+            raise ValueError("Hooks must be a registry and can only change while idle.")
+        self._hooks = value
 
     def context(self, session, config, environment, *, mode: RunMode = "execute", skills=()):
         if self._active is None or session.context_snapshot is None:
@@ -300,6 +314,7 @@ class QueryEngine:
         workflow = None
         plan_inputs = None
         plan = None
+        hooks = None
         task_handle = asyncio.current_task()
         assert task_handle is not None
         self._active = (run_id, task_handle)
@@ -310,6 +325,7 @@ class QueryEngine:
             session.last_estimate = None
             sink = self.sink_factory(path)
             events = RunEvents(sink, session.session_id, run_id, self._observe)
+            hooks = HookRunner(self.hooks, events)
             journal = SessionWrite(store, session)
             execution = self.execution_factory(session, events)
             if confirmation is not None:
@@ -323,6 +339,7 @@ class QueryEngine:
                     instructions,
                     config,
                     self.permissions.snapshot(permission_rules),
+                    hooks=self.hooks.digest,
                 )
                 task = (
                     f"Execute confirmed plan {plan.plan_id} version {plan.version}.\n"
@@ -341,6 +358,7 @@ class QueryEngine:
                             config,
                             self.permissions.snapshot(permission_rules),
                             executing=True,
+                            hooks=self.hooks.digest,
                         )
                     except PlanError as error:
                         raise ExecutionError(error.code, str(error)) from error
@@ -375,6 +393,7 @@ class QueryEngine:
                 if workflow is None:
                     execution = PlanningWorkspace(execution)
             context = self.context(session, config, execution.label, mode=mode)
+            context.hooks = hooks
             context.plan_controls = workflow is not None
             tools = tuple(
                 tool for tool in self.registry.schemas() if tool_available(mode, tool.name)
@@ -395,6 +414,7 @@ class QueryEngine:
                     "skills_requested": list(skills),
                     "tool_sources": self.registry.sources(),
                     "context": recorded_snapshot.manifest(),
+                    "hooks": {"digest": self.hooks.digest, "items": self.hooks.manifest()},
                 },
             )
             executor = ToolScheduler(
@@ -406,6 +426,7 @@ class QueryEngine:
                     task_rules=permission_rules,
                     approval_timeout_s=self.approval_timeout_s,
                     mode=mode,
+                    hooks=hooks,
                 ),
                 workflow=workflow,
             )
@@ -442,6 +463,18 @@ class QueryEngine:
 
             def emit(kind, data):
                 events.emit(kind, data, state.step or None)
+
+            context.check_fixed(tools, config)
+            await hooks.invoke(
+                HookContext(
+                    "before_run",
+                    session.session_id,
+                    run_id,
+                    mode,
+                    execution.label,
+                    data={"task": task, "kind": "compact" if compact_focus is not None else "task"},
+                )
+            )
 
             if compact_focus is not None:
                 await context.fit(
@@ -497,6 +530,8 @@ class QueryEngine:
             if workflow is None and mode == "plan" and status == "completed":
                 plan_inputs = await execution.checkpoint(config.tool_timeout_s)
         except PlanError as error:
+            status, reason, error_message = "failed", error.code, str(error)
+        except HookError as error:
             status, reason, error_message = "failed", error.code, str(error)
         except asyncio.CancelledError:
             status, reason = "cancelled", "user_cancelled"
@@ -577,6 +612,7 @@ class QueryEngine:
                             session.instructions or "",
                             config,
                             self.permissions.snapshot(permission_rules),
+                            hooks=self.hooks.digest,
                         )
                         events.emit(
                             "plan.proposed",
@@ -590,6 +626,36 @@ class QueryEngine:
                     if plan is not None:
                         current = session.plans[(plan.plan_id, plan.version)]
                         result = replace(result, plan=current.ref, plan_status=current.status)
+                    if hooks is not None and run_started:
+                        try:
+                            await hooks.invoke(
+                                HookContext(
+                                    "after_run",
+                                    session.session_id,
+                                    run_id,
+                                    workflow.mode if workflow else mode,
+                                    execution.label,
+                                    step_id=state.step or None,
+                                    data={
+                                        "status": result.status,
+                                        "stop_reason": result.stop_reason,
+                                    },
+                                )
+                            )
+                        except asyncio.CancelledError:
+                            result = replace(
+                                result, status="cancelled", stop_reason="user_cancelled"
+                            )
+                            if workflow is not None:
+                                plan = workflow.finalize("cancelled")
+                            elif plan is not None:
+                                current = session.plans[(plan.plan_id, plan.version)]
+                                if current.status in ("pending", "approved"):
+                                    plan = PlanService.invalidate(
+                                        session, journal, current, "execution_cancelled"
+                                    )
+                            if plan is not None:
+                                result = replace(result, plan_status=plan.status)
                     events.emit("run.finished", asdict(result))
                     if session.usable and journal is not None and run_started:
                         journal.finish(run_id)

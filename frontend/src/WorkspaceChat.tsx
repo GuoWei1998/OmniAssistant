@@ -309,6 +309,8 @@ const eventTitles: Record<string, string> = {
   "run.started": "开始执行",
   "tool.called": "调用工具",
   "tool.finished": "工具返回",
+  "hook.started": "开始执行 Hook",
+  "hook.finished": "Hook 执行结果",
   "approval.requested": "请求审批",
   "approval.resolved": "审批结果",
 };

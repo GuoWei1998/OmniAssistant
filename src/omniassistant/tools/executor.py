@@ -8,11 +8,13 @@ from dataclasses import asdict, replace
 
 from jsonschema import Draft202012Validator, ValidationError
 
+from omniassistant.contracts.hooks import HookContext
 from omniassistant.contracts.messages import ToolCall
 from omniassistant.contracts.modes import RunMode, tool_available, validate_mode
 from omniassistant.contracts.permissions import PermissionRule, validate_rules
 from omniassistant.errors import EventLogError, ExecutionError, ToolError
 from omniassistant.events import RunEvents
+from omniassistant.hooks import HookError
 from omniassistant.permissions.protocol import ApprovalHandler, ApprovalRequest
 from omniassistant.permissions.service import ApprovalService, PermissionService
 from omniassistant.tools.base import ToolRegistry
@@ -62,6 +64,7 @@ class ToolExecutor:
         task_rules: tuple[PermissionRule, ...] = (),
         approval_timeout_s: float = 300,
         mode: RunMode = "execute",
+        hooks=None,
     ):
         validate_mode(mode)
         validate_rules(task_rules)
@@ -71,6 +74,35 @@ class ToolExecutor:
         self.mode = mode
         self.approval = ApprovalService(approval, events, timeout_s=approval_timeout_s)
         self.events = events
+        self.hooks = hooks
+        self._entered = set()
+
+    def hook_context(self, event, call, context, data):
+        return HookContext(
+            event,
+            context.session_id,
+            context.run_id,
+            self.mode,
+            context.environment,
+            context.step_id,
+            call.call_id,
+            {"tool": call.name, **data},
+        )
+
+    async def notify_after(self, call, result, context):
+        if self.hooks is not None and self.registry.get(call.name) is not None:
+            await self.hooks.invoke(
+                self.hook_context(
+                    "after_tool",
+                    call,
+                    context,
+                    {
+                        "result": asdict(result),
+                        "entered_execution": call.call_id in self._entered,
+                    },
+                ),
+                tool=call.name,
+            )
 
     def settle(self, result: ToolResult, context: ToolContext):
         self.events.emit("tool.finished", asdict(result), context.step_id)
@@ -147,6 +179,14 @@ class ToolExecutor:
                 return self.denied(call, "plan_read_only")
             if self.permission(call, tool, context, "before_prepare").decision == "deny":
                 return self.denied(call)
+            if self.hooks is not None:
+                await self.hooks.invoke(
+                    self.hook_context("before_tool", call, context, {"arguments": arguments}),
+                    tool=call.name,
+                )
+                # Hooks may await; do not preflight after permission was revoked.
+                if self.permission(call, tool, context, "after_hook").decision == "deny":
+                    return self.denied(call)
             async with asyncio.timeout(context.timeout_s):
                 prepared = await tool.prepare(arguments, context)
             reviewed = self.permission(call, tool, context, "before_approval")
@@ -220,6 +260,7 @@ class ToolExecutor:
             async with asyncio.timeout(context.timeout_s):
                 try:
                     entered_tool = True
+                    self._entered.add(call.call_id)
                     output = await tool.execute(arguments, context)
                 except (ToolError, EventLogError, TimeoutError, OSError, UnicodeError):
                     raise
@@ -247,6 +288,13 @@ class ToolExecutor:
             )
         except ExecutionError:
             raise
+        except HookError as error:
+            return ToolResult(
+                call.call_id,
+                "denied" if error.code == "hook_blocked" else "error",
+                {"message": str(error)},
+                error.code,
+            )
         except ToolError as error:
             if error.code == "file_conflict":
                 invalidate(error.code)

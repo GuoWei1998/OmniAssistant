@@ -8,6 +8,7 @@ from omniassistant.context import compaction, pruning
 from omniassistant.context.budget import Budget, estimate, message_size, tail_start
 from omniassistant.context.providers import HostContextProvider
 from omniassistant.contracts.context import ContextBlock, RunContextSnapshot
+from omniassistant.contracts.hooks import HookContext
 from omniassistant.contracts.messages import Message, ModelRequest
 from omniassistant.contracts.modes import RunMode, validate_mode
 from omniassistant.errors import ContextLimitError, ModelError
@@ -33,6 +34,20 @@ class ContextManager:
         self.mode = mode
         self.plan_controls = False
         self.snapshot = snapshot
+        self.hooks = None
+
+    async def notify_compaction(self, event, data):
+        if self.hooks is not None:
+            await self.hooks.invoke(
+                HookContext(
+                    event,
+                    self.session.session_id,
+                    self.hooks.events.run_id,
+                    self.mode,
+                    self.environment,
+                    data=data,
+                )
+            )
 
     def runtime_blocks(self, tools=()) -> tuple[ContextBlock, ...]:
         return HostContextProvider(
@@ -161,6 +176,9 @@ class ContextManager:
             if room <= 0:
                 raise ValueError("Summary input too large.")
             request = replace(request, max_output_tokens=min(8192, room))
+            await self.notify_compaction(
+                "before_compact", {"reason": reason, "count": cut, "before": before}
+            )
             response = await complete(request)
             if response.finish_reason != "stop" or response.message.tool_calls:
                 raise ValueError("Incomplete summary or unexpected tool calls.")
@@ -194,6 +212,15 @@ class ContextManager:
                 after=self.report(history, tools, config)["total"],
                 usage=asdict(response.usage),
             ),
+        )
+        await self.notify_compaction(
+            "after_compact",
+            {
+                "reason": reason,
+                "count": cut,
+                "before": before,
+                "after": self.report(history, tools, config)["total"],
+            },
         )
         return True
 

@@ -154,6 +154,7 @@ class PlanWorkflow:
             self.session.instructions or "",
             self.config,
             self.permissions(),
+            hooks=self.engine.hooks.digest,
         )
         self.events.emit(
             "plan.proposed",
@@ -248,6 +249,7 @@ class PlanWorkflow:
             self.config,
             self.permissions(),
             same_run=True,
+            hooks=self.engine.hooks.digest,
         )
 
         async def before_mutation():
@@ -261,6 +263,7 @@ class PlanWorkflow:
                     self.config,
                     self.permissions(),
                     executing=True,
+                    hooks=self.engine.hooks.digest,
                 )
             except PlanError as error:
                 raise ExecutionError(error.code, str(error)) from error

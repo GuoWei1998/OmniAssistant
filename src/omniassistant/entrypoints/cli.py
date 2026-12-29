@@ -114,6 +114,12 @@ def show_progress(event: dict):
         )
     elif kind == "tool.called":
         print(f"[tool] {data['name']}", file=sys.stderr)
+    elif kind == "hook.finished":
+        print(
+            f"[hook] {data['hook_id']} {data['status']}"
+            + (f" ({data['error_code']})" if data.get("error_code") else ""),
+            file=sys.stderr,
+        )
     elif kind == "tool.finished":
         detail = data["content"]
         summary = detail.get("message", "")

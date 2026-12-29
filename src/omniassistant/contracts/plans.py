@@ -97,6 +97,7 @@ class PlanVersion:
     execution_run_id: str | None = None
     execution_revision: int | None = None
     skills: tuple[str, ...] = ()
+    hooks: str | None = None
 
     def __post_init__(self):
         PlanRef(self.plan_id, self.version)
@@ -131,6 +132,7 @@ class PlanVersion:
                 )
             )
             or (self.status == "approved" and not self.execution_run_id)
+            or (self.hooks is not None and not is_digest(self.hooks))
             or (self.status in ("pending", "rejected") and self.execution_run_id is not None)
         ):
             raise ValueError("Invalid plan version.")

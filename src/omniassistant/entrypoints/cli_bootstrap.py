@@ -6,6 +6,7 @@ from omniassistant.application import Application
 from omniassistant.bootstrap import build_engine
 from omniassistant.config import Settings
 from omniassistant.configuration import ConfigService
+from omniassistant.hooks.builtins import builtin_registry
 from omniassistant.integrations.mcp.tools import register_mcp_tools
 from omniassistant.permissions.service import PermissionService
 from omniassistant.services.api.deepseek import model_capabilities
@@ -104,6 +105,7 @@ async def cli_application(arguments, *, approval, plan_reviewer, observer, provi
             execution_factory=execution_factory,
             permissions=PermissionService(host_rules=settings.permission_rules),
             skill_catalog=SkillCatalog.discover(arguments.workspace.resolve()),
+            hooks=builtin_registry(settings.hooks),
         )
         yield Application(
             runtime,

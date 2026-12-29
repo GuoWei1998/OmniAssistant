@@ -1057,7 +1057,101 @@ CLI 装配时发现工具；Web 每个任务创建 Runtime 时发现。只注册
 
 #### 8.4.8 Hooks
 
-待实现。职责占位：在任务开始、工具执行前后、停止和压缩前后运行受限回调，不提升权限、不绕过拒绝、不直接改写权威历史。
+Hooks 是 Runtime 在固定生命周期节点调用的扩展逻辑，用于执行约定检查、阻止不符合条件的操作和记录结果。例如，模型请求 write_file 时，可先检查目标路径是否受保护，再决定是否进入原有审批与执行流程。Hook 由 Runtime 触发，不依赖模型主动调用。
+
+已实现可信宿主注册的异步回调，不加载项目中的 Python 或 Shell 脚本，不改写工具参数、结果、Prompt 或会话历史。自动格式化、测试命令和外部通知发送涉及额外副作用，后续另行设计执行环境、授权和资源回收。
+
+##### 职责与架构
+
+```mermaid
+flowchart TB
+    Host[CLI / Web Worker 装配] --> Config[可信 Hook 配置]
+    Config --> Registry[HookRegistry：注册、匹配与固定顺序]
+    Registry --> Runner[HookRunner：超时、结果校验与失败处理]
+
+    Engine[QueryEngine：任务开始与结束] --> Runner
+    Executor[ToolExecutor：工具执行前检查] --> Runner
+    Scheduler[ToolScheduler：结果结算后通知] --> Runner
+    Context[ContextManager：摘要压缩前后] --> Runner
+
+    Runner --> Handlers[已注册的 Hook 处理器]
+    Runner --> Events[RunEvents：记录执行与失败]
+
+    Executor --> Policy[现有权限判定]
+    Policy --> Approval[现有审批与执行前复核]
+    Approval --> Tools[内置工具 / MCP 工具]
+    Tools --> Scheduler
+
+    Events --> Logs[私有事件日志]
+    Events --> Projection[CLI 展示 / Web 安全事件投影]
+```
+
+图中表示依赖关系；工具执行顺序见下文。Client、沙箱及业务 Server 不各自实现一套 Hooks，内置工具和 MCP 工具共用 Runtime 接入点。Agent-env 和 MCP Server 无需修改。
+
+| 模块 | 职责与边界 |
+| --- | --- |
+| HookSpec / HookRegistry | 声明唯一标识、触发节点、处理器、工具匹配条件与超时；检查重名和非法配置，冻结注册顺序 |
+| HookContext / HookResult | 提供带版本的输入快照；阻断型结果为 continue 或 block，通知型只报告处理状态 |
+| HookRunner | 按顺序调用匹配处理器，限制等待时间与输出大小，归一错误并记录事件；不执行模型或工具循环 |
+| QueryEngine | 管理任务级触发点，注入本次固定的 Hook 集合，维持导出、清理与最终结果规则 |
+| ToolExecutor / ToolScheduler | 落实工具前置阻断和结算后通知，保持参数、权限、审批及批次协议完整 |
+| ContextManager | 在真正的摘要压缩前后通知，不把一次预算检查或旧工具结果清理当作摘要压缩 |
+
+RunEvents 的 observer 仍用于展示，其异常被隔离，不能返回阻断决定。HookRunner 使用独立的异步接口，结果由调用它的业务模块处理，不通过事件订阅反向控制执行。
+
+##### 生命周期与调用顺序
+
+| Hook | 触发位置 | 首版行为 |
+| --- | --- | --- |
+| BeforeRun | 任务已登记、上下文准备完成，普通循环或手动压缩开始前 | 检查并允许继续或阻止任务 |
+| BeforeTool | 工具存在、参数合法且模式与初步权限允许之后，prepare 之前 | 检查并允许继续或阻止本次工具 |
+| AfterTool | 工具结果限长并记录 tool.finished 后 | 通知；包含成功、失败、拒绝和取消状态，明确是否进入实际执行 |
+| BeforeCompact | 已确定需要摘要压缩，构造摘要请求之前 | 通知；区分手动、阈值及溢出恢复原因 |
+| AfterCompact | 摘要已追加到 Journal 并应用到有效历史后 | 通知；摘要失败时不触发 |
+| AfterRun | 工具结算、导出和环境清理完成或失败后，最终完成记录之前 | 通知；接收已确定的状态及停止原因 |
+
+普通工具顺序为：参数校验 → 模式与权限初判 → BeforeTool → prepare → 权限复判与必要审批 → 原有复核 → 工具执行 → 结果限长和结算 → AfterTool。BeforeTool 先于预检，避免为了最终被阻止的操作创建沙箱或上传文件；Hook 之后仍执行全部原有权限检查。
+
+工具已知但被权限拒绝时，不运行 BeforeTool，AfterTool 可收到未执行的结果。批次中因控制边界或取消而根本未调度的后续项只保留原有协议结算，不逐项运行 Hook。非只读 MCP 等操作结果不明时，保持现有停止语义，不能补造普通成功或失败结果来触发通知。
+
+EnterPlanMode、ExitPlanMode 首版不接入工具 Hooks，其授权、批次边界和阶段转换继续由 PlanWorkflow 负责。Plan 中允许的读取和搜索仍经过普通工具 Hooks。/help、/config 等不创建 Run 的查询不触发任务 Hooks；手动压缩触发任务与摘要 Hooks，不触发工具 Hooks。
+
+AfterTool 表示单个结果已经结算，不代表整批消息已提交到 Journal。Hook 不负责提交或修补工具协议；整批持久化仍由 QueryLoop 和 SessionWrite 完成。
+
+##### 配置、输入与权限边界
+
+Hook 集合由可信宿主装配，默认为空。CLI 和 Web Worker 从 OMNIASSISTANT_HOOKS 读取 JSON 数组，只引用已注册处理器，不接受任意导入路径、命令或模型提供的可执行内容。启动时校验配置，每次 Run 固定集合、顺序、处理器版本和配置指纹，活动任务不热更新。评测默认关闭，可由适配器显式注入。
+
+内置 protect_paths 处理器在 before_tool 检查 write_file 的指定相对路径及子路径；不解析符号链接别名，不代替命令或 MCP 业务访问的授权。observe 处理器仅记录生命周期元数据。自定义回调由可信装配代码通过 HookHandlerSpec 注册；修改实现时显式更新版本。
+
+输入快照包含 Hook 标识、触发类型、Session／Run／Step／call_id、当前模式及执行环境，并按节点提供任务、工具参数、受限工具结果或压缩统计。处理器只接收所需数据的独立副本，不取得 Session、Journal、Workspace、Provider 或完整凭据；修改副本不影响实际操作。原始回调输出不注入模型上下文；工具被阻止时，仅通过标准工具结果返回受限原因。
+
+Hook 只能增加限制。continue 仅表示本项检查通过，不授予权限，不代替工具审批或计划确认；block 不能被自动审批覆盖。Hook 不能扩大工具表、绕过预算，或在 Plan 中执行文件写入和命令。回调运行在 Runtime 所在进程：CLI 为本机，Web 为 Worker，并不具有 Agent-env 沙箱隔离。首版仅允许可信、可取消的处理器，不提供不可信代码隔离保证。
+
+##### 失败、取消与恢复
+
+| 场景 | 处理方式 |
+| --- | --- |
+| BeforeRun 返回 block、异常、超时或非法结果 | 不调用模型，返回相应 Hook 停止原因，仍执行资源收尾 |
+| BeforeTool 返回 block | 返回 denied / hook_blocked，不预检、不审批、不执行该工具 |
+| BeforeTool 异常、超时或非法结果 | 返回明确的 Hook 错误结果，不执行工具；模型可解释失败 |
+| 通知型 Hook 异常、超时或非法结果 | 记录失败，保留原工具及任务结果，不重试原操作 |
+| 用户取消 | 传播取消并等待处理器退出，继续原有批次结算和环境清理；通知不得无限延迟退出 |
+| 事件日志写入失败 | 沿用日志故障规则停止任务，不按普通通知失败忽略 |
+
+同一触发点按注册顺序串行执行；阻断型首次 block 或错误后停止后续检查，通知型单项失败不影响其他通知。默认单项超时 1 秒、单次触发总预算 5 秒，最大均为 30 秒。最多 32 项，单项配置最多 8 KiB；回调只返回最多 64 字节的原因码，拒绝任意文本输出。异步超时依赖处理器配合取消；阻塞进程的同步代码不在首版支持范围内。Hook 不递归触发 Hook，不自动重试，不请求新的模型步骤。
+
+私有日志记录本次配置清单及指纹，并追加 hook.started、hook.finished，包含标识、关联调用、耗时、状态和受限原因。默认不重复记录完整输入；Web 仅投影安全字段，不公开任务原文、参数、回调输出或内部异常。任务最终事件在 AfterRun 处理后写入，通知失败不得掩盖导出、清理或执行结果不明等原始故障。
+
+会话恢复重放已提交事实，不重放 Hook。新任务使用当前宿主集合；计划保存 Hook 指纹，确认和首次修改前核验，变化时以 hooks_changed 使旧计划失效。旧计划缺少该字段时按无 Hook 处理，仅与空集合兼容。日志中只有 started 而没有 finished，表示该回调结果未确认，不能推定未执行或自动补做。首版不增加数据库表，不以 Hook 日志承诺恰好执行一次。
+
+##### 修改范围与验收
+
+contracts/hooks.py 定义输入与结果，hooks 模块实现注册表、运行器与内置处理器；宿主装配入口注入注册表，QueryEngine、ToolExecutor、ToolScheduler 和 ContextManager 提供调用点，CLI 与 Web 事件投影展示受限字段。具体工具、Agent-env 和 MCP Server 保持原有职责。
+
+验收覆盖固定顺序及匹配、空集合兼容、任务与工具阻断、超时、非法返回、取消、通知失败与日志失败的区别；确认明确 deny 不可被放行，自动审批不能覆盖 block，Plan 无副作用，内置与 MCP 工具共用链路，失败不重做工具，恢复不重放回调。摘要测试覆盖手动和自动压缩、仅清理未摘要、摘要失败及成功后的持久化顺序。
+
+代码入口：[契约](../../src/omniassistant/contracts/hooks.py)、[注册表](../../src/omniassistant/hooks/registry.py)、[运行器](../../src/omniassistant/hooks/runner.py)及[内置处理器](../../src/omniassistant/hooks/builtins.py)。验证见 [test_hooks.py](../../tests/test_hooks.py)，配置及扩展示例见 [Hooks 使用说明](../hooks.md)。
 
 #### 8.4.9 Remote
 

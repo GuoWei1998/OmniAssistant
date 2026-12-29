@@ -66,7 +66,7 @@ async def query_loop(
             record("messages", messages=[asdict(m) for m in [response.message, *batch]])
             history.extend([response.message, *batch])
             state.pending_batch = False
-            if any(result.status == "cancelled" for result in results):
+            if executor.cancelled or any(result.status == "cancelled" for result in results):
                 raise asyncio.CancelledError
             if workflow:
                 await workflow.after_batch()
