@@ -15,6 +15,7 @@ from omniassistant.contracts.permissions import PermissionRule
 from omniassistant.contracts.plans import PlanRef
 from omniassistant.contracts.requests import CompactIntent, ConfirmPlanIntent, TaskIntent
 from omniassistant.contracts.runs import ResolvedConfig, RunConfig, RunResult
+from omniassistant.contracts.tasks import AgentRunnerPort, TaskLimits, TaskRef
 from omniassistant.contracts.workspace import ExecutionWorkspace
 from omniassistant.errors import (
     ContextLimitError,
@@ -39,6 +40,8 @@ from omniassistant.sessions.service import SessionRepository, SessionWrite
 from omniassistant.sessions.transcript import Session
 from omniassistant.skills import SkillCatalog, SkillError
 from omniassistant.state.store import StateStore
+from omniassistant.tasks.budget import RunBudget
+from omniassistant.tasks.manager import ChildResources, TaskManager
 from omniassistant.tools.base import ToolRegistry
 from omniassistant.tools.executor import ToolExecutor
 from omniassistant.tools.scheduler import ToolScheduler
@@ -65,7 +68,15 @@ class QueryEngine:
         skill_catalog: SkillCatalog | None = None,
         context_providers: tuple | None = None,
         hooks: HookRegistry | None = None,
+        task_limits: TaskLimits | None = None,
+        agent_runner: AgentRunnerPort | None = None,
+        shared_budget: RunBudget | None = None,
+        ancestry: TaskRef | None = None,
+        role_instructions: str = "",
     ):
+        self.task_limits, self.agent_runner = task_limits, agent_runner
+        self.shared_budget, self.ancestry = shared_budget, ancestry
+        self.role_instructions = role_instructions
         self.hooks = hooks if hooks is not None else HookRegistry()
         self.include_global_instructions = include_global_instructions
         self.skill_catalog = skill_catalog if skill_catalog is not None else SkillCatalog()
@@ -127,6 +138,7 @@ class QueryEngine:
             session=session,
             mode=mode,
             snapshot=snapshot,
+            role_instructions=self.role_instructions,
         )
 
     def current_instructions(self, session):
@@ -315,6 +327,8 @@ class QueryEngine:
         plan_inputs = None
         plan = None
         hooks = None
+        tasks = None
+        budget = self.shared_budget or (RunBudget(self.task_limits) if self.task_limits else None)
         task_handle = asyncio.current_task()
         assert task_handle is not None
         self._active = (run_id, task_handle)
@@ -415,8 +429,21 @@ class QueryEngine:
                     "tool_sources": self.registry.sources(),
                     "context": recorded_snapshot.manifest(),
                     "hooks": {"digest": self.hooks.digest, "items": self.hooks.manifest()},
+                    "parent_task": asdict(self.ancestry) if self.ancestry else None,
                 },
             )
+            if self.task_limits is not None and self.agent_runner is not None:
+                tasks = TaskManager(
+                    self.agent_runner,
+                    self.task_limits,
+                    session,
+                    config,
+                    ChildResources(
+                        execution, self.permissions, permission_rules, self.hooks, budget, events
+                    ),
+                    path.parent,
+                    snapshot,
+                )
             executor = ToolScheduler(
                 ToolExecutor(
                     self.registry,
@@ -457,7 +484,9 @@ class QueryEngine:
                         },
                         state.step or None,
                     )
-                response = await self.gateway.complete(request, config, events, state.step or None)
+                response = await self.gateway.complete(
+                    request, config, events, state.step or None, budget=budget
+                )
                 state.add_usage(response.usage)
                 return response
 
@@ -506,6 +535,7 @@ class QueryEngine:
                     run_id,
                     execution,
                     workflow=workflow,
+                    tasks=tasks,
                 )
             if workflow:
                 mode = workflow.mode
@@ -540,7 +570,7 @@ class QueryEngine:
         except ContextSourceError as error:
             status, reason, error_message = "failed", error.code, str(error)
         except ModelError as error:
-            status = "limited" if error.code == "context_budget" else "failed"
+            status = "limited" if error.code in {"context_budget", "task_budget"} else "failed"
             reason, error_message = error.code, str(error)
         except ExecutionError as error:
             status, reason, error_message = "failed", error.code, str(error)
@@ -551,6 +581,15 @@ class QueryEngine:
             # Infrastructure failures may have prevented recording an executed outcome.
             session.usable = False
         finally:
+            if tasks is not None:
+                try:
+                    await tasks.close()
+                except asyncio.CancelledError:
+                    status, reason = "cancelled", "user_cancelled"
+                except Exception:
+                    status, reason = "failed", "subagent_cleanup"
+                    error_message = "Could not finish child task cleanup."
+                    session.usable = False
             if execution is not None:
                 cleanup = asyncio.create_task(execution.close())
                 try:
@@ -577,11 +616,16 @@ class QueryEngine:
                 status,
                 reason,
                 state.step,
-                state.usage or Usage(),
+                (
+                    budget.usage(run_id if self.ancestry else None)
+                    if budget
+                    else state.usage or Usage()
+                ),
                 str(path),
                 state.final_text,
                 error_message,
                 export_path,
+                usage_report=budget.report(run_id, root=self.ancestry is None) if budget else None,
             )
             if context is not None and session.usable:
                 result = replace(
@@ -666,11 +710,12 @@ class QueryEngine:
                         "failed",
                         "log_error",
                         state.step,
-                        state.usage or Usage(),
+                        result.usage,
                         str(path),
                         state.final_text,
                         "Could not record run completion.",
                         export_path,
+                        usage_report=result.usage_report,
                     )
             if journal is not None:
                 journal.close()

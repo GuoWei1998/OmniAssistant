@@ -20,6 +20,9 @@ class Tool(ABC):
     requires_approval = False
     source: dict | None = None
 
+    def execution_timeout(self, context: ToolContext) -> float | None:
+        return context.timeout_s
+
     async def prepare(self, arguments: dict, context: ToolContext) -> PreparedOperation:
         return PreparedOperation()
 

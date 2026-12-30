@@ -114,6 +114,20 @@ def show_progress(event: dict):
         )
     elif kind == "tool.called":
         print(f"[tool] {data['name']}", file=sys.stderr)
+    elif kind in {"task.started", "task.finished"}:
+        print(
+            f"[subagent] {data['task_id']} "
+            + (
+                "running" if kind == "task.started" else f"{data['status']} ({data['stop_reason']})"
+            ),
+            file=sys.stderr,
+        )
+    elif kind == "task.progress":
+        print(
+            f"[subagent:{data['task_id'][:8]}] step {data['child_step']} "
+            f"{data['event']} {data.get('name') or data.get('status') or ''}",
+            file=sys.stderr,
+        )
     elif kind == "hook.finished":
         print(
             f"[hook] {data['hook_id']} {data['status']}"

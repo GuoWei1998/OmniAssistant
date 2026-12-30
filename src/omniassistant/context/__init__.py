@@ -25,6 +25,7 @@ class ContextManager:
         session: Session | None = None,
         mode: RunMode = "execute",
         snapshot: RunContextSnapshot | None = None,
+        role_instructions: str = "",
     ):
         validate_mode(mode)
         self.session = session or Session(workspace)
@@ -35,6 +36,7 @@ class ContextManager:
         self.plan_controls = False
         self.snapshot = snapshot
         self.hooks = None
+        self.role_instructions = role_instructions
 
     async def notify_compaction(self, event, data):
         if self.hooks is not None:
@@ -50,9 +52,15 @@ class ContextManager:
             )
 
     def runtime_blocks(self, tools=()) -> tuple[ContextBlock, ...]:
-        return HostContextProvider(
+        blocks = HostContextProvider(
             self.environment, self.mode, tuple(tools), self.plan_controls
         ).load(self.workspace)
+        if self.role_instructions:
+            blocks = (
+                *blocks,
+                ContextBlock.create("host:agent-role", "system", "host", self.role_instructions),
+            )
+        return blocks
 
     def prompt(self, tools=()) -> str:
         return "\n".join(block.content for block in self.runtime_blocks(tools))

@@ -106,6 +106,7 @@ async def cli_application(arguments, *, approval, plan_reviewer, observer, provi
             permissions=PermissionService(host_rules=settings.permission_rules),
             skill_catalog=SkillCatalog.discover(arguments.workspace.resolve()),
             hooks=builtin_registry(settings.hooks),
+            task_limits=settings.task_limits if settings.subagents_enabled else None,
         )
         yield Application(
             runtime,

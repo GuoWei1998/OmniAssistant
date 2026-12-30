@@ -28,7 +28,7 @@ Agent Runtime 接收一次任务，在会话中组织模型输入、调用模型
 | 会话以追加日志持久化 | 先保存历史转换，再改变内存视图；压缩不覆盖旧记录 |
 | 本地、沙箱和评测环境 | 经 ExecutionWorkspace 统一接入，具体隔离与文件交付语义由适配器负责 |
 
-模型协议、执行结果及工作区接口见[接口契约](contracts.md)。当前不包含多 Agent、插件等扩展。
+模型协议、执行结果及工作区接口见[接口契约](contracts.md)。当前支持单个只读子 Agent，尚不包含并行团队和插件等扩展。
 
 ## 2. 模块职责与边界
 
@@ -99,7 +99,7 @@ flowchart TB
 | 行为与状态层 | 命令、工具、上下文、状态投影、权限、会话、任务和事件规则 | 各模块维护自身事实，跨模块通过明确接口协作 |
 | 扩展与服务 | 提供模型与工作区服务，注册工具、命令和其他扩展能力 | 不复制执行循环，不绕过权限，不直接修改会话历史 |
 
-外围实现负责模型适配、文件与沙箱、日志、消息传输和产物交付，通过协议接入上述模块。共享契约不依赖具体宿主或基础设施。当前工具注册表在运行时创建时冻结，动态能力快照、任务 DAG 和多 Agent 等仍待实现。
+外围实现负责模型适配、文件与沙箱、日志、消息传输和产物交付，通过协议接入上述模块。共享契约不依赖具体宿主或基础设施。当前工具注册表在运行时创建时冻结，动态能力快照、任务 DAG 和多 Agent 并行仍待实现。
 
 ### 2.2 外部协作与责任边界
 
@@ -787,7 +787,63 @@ Journal 的 mode_changed 保存 ModeState；计划记录保存版本、状态、
 
 #### 8.3.8 任务管理：TaskManager
 
-待实现。职责占位：管理父子任务、任务状态、结果引用、前后台归属、取消和资源生命周期，通过 AgentRunnerPort 请求子 Agent。后端已有的 Web Run 调度不能视为该模块已实现；子任务运行、预算与权限隔离需后续单独设计。
+主 Agent 通过 delegate_analysis 委派一次只读分析，并等待结果后继续。子 Agent 使用独立 Session、Run 和日志，复用同一 QueryEngine／QueryLoop，不复制父会话历史。首版固定 analysis 类型，每个父 Run 最多委派一次、深度为一层；不提供后台执行、并行团队或子 Agent 写入。
+
+##### 职责与架构
+
+```mermaid
+flowchart TB
+    Host[CLI / Web Worker] --> Parent[父 QueryEngine / QueryLoop]
+    Parent --> Executor[ToolExecutor：权限、审批与 Hooks]
+    Executor --> Delegate[delegate_analysis]
+    Delegate --> Manager[TaskManager：父子关系、限额、取消与结果]
+    Manager --> Port[AgentRunnerPort]
+    Port --> Runner[LocalAgentRunner：当前进程创建子 Runtime]
+    Runner --> Child[独立 QueryEngine / Session / Run]
+    Child --> Read[read_file / search_code]
+    Read --> View[借用式只读 Workspace]
+    View --> Workspace[父任务持有的执行环境]
+    Parent -.模型请求.-> Budget[共享 RunBudget：请求与用量记录]
+    Child -.模型请求.-> Budget
+    Child --> Report[分析报告及状态]
+    Report --> Manager
+    Manager --> Result[标准工具结果]
+    Result --> Parent
+    Manager --> Events[父任务进度事件]
+    Child --> Logs[独立子会话与私有日志]
+```
+
+| 模块 | 职责 |
+| --- | --- |
+| DelegateAnalysis | 声明委派参数，经过普通工具链路调用 TaskManager，返回受限结果 |
+| TaskManager | 固定父子标识，限制一次委派，管理运行、取消和终态；不执行模型循环 |
+| AgentRunnerPort / LocalAgentRunner | 提供内部执行端口；当前实现与父 Runtime 同进程运行，不另建服务 |
+| BorrowedReadOnlyWorkspace | 借用父环境的读取能力，禁止写入、命令及导出；close 不关闭底层环境 |
+| RunBudget | 在模型网关记录父子请求与已报告用量，约束整棵任务的消耗 |
+
+##### 输入、能力与结果
+
+模型仅提供 task 和可选 relevant_paths；后者是阅读指引，不是授权边界。任务标识、模型、配置、权限、预算和角色由宿主确定。子任务沿用用户身份与父任务固定的项目规则，不默认继承 Skill 或完整聊天历史；角色指令要求返回 summary、findings 和 limitations 的 JSON 报告。运行器校验格式和大小，报告仍需主 Agent 判断，不能成为系统指令或授权。
+
+子工具表只注册读取和搜索；权限判定取父级当前有效规则与只读能力的交集。明确 deny 不可覆盖，父级要求 ask 的访问在首版从严拒绝，不转为自动批准。Workspace 在执行边界再次阻止模型写入和命令；输入准备、适配器固定枚举及清理沿用宿主规则，父级 Hooks 继续生效。子 Runtime 不注册 MCP、委派或 Plan 控制工具。
+
+CLI 和 Web 默认开启，支持宿主关闭；共享库和评测默认关闭，由调用方显式启用。委派只在 Execute 可用，子任务的只读限制不使用 Plan 工作流。以后在 Plan 中开放委派前，需把子读取证据纳入父计划依赖。
+
+##### 预算、取消与失败
+
+子任务默认最多 8 步、输入限额 16000、输出上限 2048 tokens，步数、上下文、输出和重试不超过父级对应配置；等待期限由宿主独立配置，默认 120 秒。根任务默认最多 64 次模型请求、500000 tokens 的预算，摘要与重试也纳入。请求前按输入估算及最大输出预留，收到用量后校准；未报告的消耗不退款。估算不等于精确计费，也不能保证服务端实际消耗绝不越界。
+
+每次实际模型请求有唯一标识，只累计一次。父 RunResult.usage 返回父子合计，子结果只作明细，不能重复相加；父会话 last_usage 保持父模型请求的用量，用于上下文校准。失败或取消未取得用量时标记统计不完整，不伪造零消耗。Web 只结算根 Run，不为内部子任务另建排队记录。
+
+委派采用独立等待期限，普通文件工具保留原超时。父任务取消或委派超时后，TaskManager 先取消并等待子执行、日志和回调收尾，再返回或传播取消；父 QueryEngine 最后关闭 Workspace。子任务结束不能关闭父环境或共享模型客户端。子任务失败、达到限制或报告非法时返回明确状态，父 Agent 可说明限制或自行继续；日志故障停止父任务，不按普通分析失败忽略。
+
+##### 记录、恢复与验收
+
+父私有日志记录 task.created、task.started、task.progress 和 task.finished，关联 task_id、父子 Session／Run 及原工具调用。子日志和会话放在父 Run 目录的独立子目录，公开事件仅投影安全进度，子模型消息不进入父会话。恢复只重放已提交事实，未完成子任务不得自动重跑或推定成功。
+
+验收覆盖会话隔离、固定上下文、只读与父级撤权、一次委派及深度限制、Hooks、取消和超时无遗留执行、父环境仍可使用、请求及用量去重、统计不完整、日志失败和旧会话恢复。现有 Web 队列调度继续由后端负责。
+
+实现入口：[任务管理](../../src/omniassistant/tasks/manager.py)、[执行端口与契约](../../src/omniassistant/contracts/tasks.py)、[子 Runtime 装配](../../src/omniassistant/tasks/runner.py)、[预算与用量](../../src/omniassistant/tasks/budget.py)。配置与手工验证见[使用说明](../subagents.md)，离线回归见 [test_tasks.py](../../tests/test_tasks.py)。
 
 #### 8.3.9 事件与用量：EventPublisher / UsageLedger
 
@@ -797,7 +853,7 @@ Journal 的 mode_changed 保存 ModeState；计划记录保存版本、状态、
 
 模型网关记录请求、响应或失败，任务内状态汇总已返回响应的用量，摘要调用也计入。会话日志、私有轨迹、执行进程回执和后端事件保持用途分离。
 
-独立 UsageLedger、按模型调用 ID 去重的持久账本及父子任务用量汇总待实现，当前不能将累计值理解为完整计费账本。
+单根任务的父子用量由第 8.3.8 节的 RunBudget 汇总。独立 UsageLedger 和跨任务的持久计费账本仍待实现，当前不能将累计值理解为完整计费账本。
 
 代码入口：[事件发布](../../src/omniassistant/events.py)、[私有日志](../../src/omniassistant/infrastructure/trace/jsonl.py)、[公开投影与回执](../../src/omniassistant/infrastructure/transport/worker_protocol.py)。
 

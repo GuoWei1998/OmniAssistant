@@ -22,6 +22,18 @@ SAFE_FIELDS = {
     "context.compact_failed": ("before", "after", "reason"),
     "hook.started": ("hook_id", "event", "call_id"),
     "hook.finished": ("hook_id", "event", "call_id", "status", "error_code", "duration_ms"),
+    "task.created": ("task_id", "child_run_id", "call_id"),
+    "task.started": ("task_id", "child_run_id", "call_id"),
+    "task.progress": (
+        "task_id",
+        "child_run_id",
+        "event",
+        "child_step",
+        "name",
+        "status",
+        "error_code",
+    ),
+    "task.finished": ("task_id", "child_run_id", "status", "stop_reason"),
 }
 
 

@@ -147,6 +147,7 @@ class ToolExecutor:
         )
 
     async def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
+        context = replace(context, call_id=call.call_id)
         self.events.emit("tool.called", asdict(call), context.step_id)
         started = time.monotonic()
         authorization = None
@@ -257,7 +258,7 @@ class ToolExecutor:
             if authorization is not None and authorization.expired:
                 invalidate("approval_timeout")
                 return self.approval_failure(call, "timeout")
-            async with asyncio.timeout(context.timeout_s):
+            async with asyncio.timeout(tool.execution_timeout(context)):
                 try:
                     entered_tool = True
                     self._entered.add(call.call_id)
@@ -266,8 +267,8 @@ class ToolExecutor:
                     raise
                 except Exception as error:
                     raise ToolError("tool_error", f"Tool failed: {type(error).__name__}") from error
-            status = "ok"
-            code = None
+            status = "error" if output.error_code else "ok"
+            code = output.error_code
             if call.name == "execute_command" and output.data.get("exit_code") != 0:
                 status, code = "error", "command_failed"
             return ToolResult(

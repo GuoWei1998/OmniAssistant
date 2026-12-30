@@ -203,6 +203,7 @@ class Job:
             permissions=PermissionService(host_rules=settings.permission_rules),
             approval_timeout_s=self.worker.approval_timeout,
             hooks=builtin_registry(settings.hooks),
+            task_limits=settings.task_limits if settings.subagents_enabled else None,
         )
         try:
             await self.check()
@@ -278,6 +279,7 @@ class Job:
                 "stop_reason": result.stop_reason,
                 "steps": result.steps,
                 "usage": asdict(result.usage),
+                "usage_report": result.usage_report,
                 "final_text": result.final_text,
                 "error": result.error,
                 "artifacts": artifacts,

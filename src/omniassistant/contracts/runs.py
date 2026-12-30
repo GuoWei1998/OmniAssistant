@@ -125,3 +125,4 @@ class RunResult:
     context_report: dict | None = None
     plan: PlanRef | None = None
     plan_status: str | None = None
+    usage_report: dict | None = None

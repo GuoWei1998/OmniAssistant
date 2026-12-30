@@ -1,10 +1,13 @@
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from omniassistant.contracts.messages import Message
 from omniassistant.contracts.workspace import ExecutionWorkspace
+
+if TYPE_CHECKING:
+    from omniassistant.tasks.manager import TaskManager
 
 ToolStatus = Literal["ok", "error", "denied", "timeout", "cancelled"]
 
@@ -13,6 +16,7 @@ ToolStatus = Literal["ok", "error", "denied", "timeout", "cancelled"]
 class ToolOutput:
     data: dict
     truncated: bool = False
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,8 @@ class ToolContext:
     max_file_bytes: int = 1024 * 1024
     max_result_bytes: int = 20 * 1024
     execution: ExecutionWorkspace = field(kw_only=True)
+    tasks: "TaskManager | None" = field(default=None, kw_only=True)
+    call_id: str | None = field(default=None, kw_only=True)
 
     @property
     def environment(self) -> str:

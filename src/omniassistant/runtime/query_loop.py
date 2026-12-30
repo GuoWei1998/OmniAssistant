@@ -23,6 +23,7 @@ async def query_loop(
     run_id,
     execution,
     workflow=None,
+    tasks=None,
 ):
     status, reason = "failed", "internal_error"
     for step in range(1, config.max_steps + 1):
@@ -60,6 +61,7 @@ async def query_loop(
                 config.max_file_bytes,
                 config.max_result_bytes,
                 execution=execution,
+                tasks=tasks,
             )
             results = await executor.execute_batch(response.message.tool_calls, tool_context)
             batch = [result.message() for result in results]
@@ -76,7 +78,7 @@ async def query_loop(
             step_status, step_reason = "limited", "context_budget"
             raise
         except ModelError as error:
-            step_status = "limited" if error.code == "context_budget" else "failed"
+            step_status = "limited" if error.code in {"context_budget", "task_budget"} else "failed"
             step_reason = error.code
             raise
         except asyncio.CancelledError:

@@ -311,6 +311,10 @@ const eventTitles: Record<string, string> = {
   "tool.finished": "工具返回",
   "hook.started": "开始执行 Hook",
   "hook.finished": "Hook 执行结果",
+  "task.created": "创建分析子任务",
+  "task.started": "开始子任务",
+  "task.progress": "子任务进度",
+  "task.finished": "子任务结束",
   "approval.requested": "请求审批",
   "approval.resolved": "审批结果",
 };

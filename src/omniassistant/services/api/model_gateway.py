@@ -39,16 +39,29 @@ class ModelGateway:
         self.provider = provider
 
     async def complete(
-        self, request: ModelRequest, config: RunConfig, events: RunEvents, step: int | None
+        self,
+        request: ModelRequest,
+        config: RunConfig,
+        events: RunEvents,
+        step: int | None,
+        *,
+        budget=None,
     ) -> ModelResponse:
         for attempt in range(config.max_retries + 1):
-            events.emit(
-                "model.requested", {"attempt": attempt + 1, "request": asdict(request)}, step
-            )
+            key = budget.reserve(events.run_id, request) if budget else None
+            sent = False
             started = time.monotonic()
             try:
+                events.emit(
+                    "model.requested",
+                    {"attempt": attempt + 1, "request": asdict(request), "usage_id": key},
+                    step,
+                )
                 async with asyncio.timeout(config.model_timeout_s):
+                    sent = True
                     response = await self.provider.complete(request)
+                if budget:
+                    budget.settle(key, response.usage)
                 validate_response(response)
             except TimeoutError:
                 failure = ModelError("model_timeout", "Model request timed out.", retryable=True)
@@ -61,16 +74,21 @@ class ModelGateway:
                         "attempt": attempt + 1,
                         "response": asdict(response),
                         "duration_ms": (time.monotonic() - started) * 1000,
+                        "usage_id": key,
                     },
                     step,
                 )
                 return response
+            finally:
+                if budget:
+                    budget.settle(key, sent=sent)
             events.emit(
                 "model.failed",
                 {
                     "attempt": attempt + 1,
                     "code": failure.code,
                     "message": str(failure),
+                    "usage_id": key,
                     "duration_ms": (time.monotonic() - started) * 1000,
                 },
                 step,

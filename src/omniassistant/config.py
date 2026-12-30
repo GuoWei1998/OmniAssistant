@@ -8,6 +8,7 @@ from dotenv import dotenv_values
 
 from omniassistant.contracts.hooks import HookSpec
 from omniassistant.contracts.permissions import PermissionRule
+from omniassistant.contracts.tasks import TaskLimits
 from omniassistant.hooks.builtins import builtin_registry
 from omniassistant.hooks.registry import load_specs
 from omniassistant.integrations.mcp.config import ServerConfig, load_servers
@@ -49,6 +50,8 @@ class Settings:
     permission_rules: tuple[PermissionRule, ...] = ()
     mcp_servers: tuple[ServerConfig, ...] = field(default=(), repr=False)
     hooks: tuple[HookSpec, ...] = field(default=(), repr=False)
+    subagents_enabled: bool = True
+    task_limits: TaskLimits = field(default_factory=TaskLimits)
 
     def context_options(self) -> dict:
         return {
@@ -114,10 +117,26 @@ class Settings:
             permission_rules=permission_rules,
             mcp_servers=load_servers(value("OMNIASSISTANT_MCP_SERVERS") or "[]", value),
             hooks=load_specs(value("OMNIASSISTANT_HOOKS") or "[]"),
+            subagents_enabled=value("OMNIASSISTANT_SUBAGENTS_ENABLED", "true").lower() == "true",
+            task_limits=load_task_limits(value("OMNIASSISTANT_TASK_LIMITS") or "{}"),
         )
+        if value("OMNIASSISTANT_SUBAGENTS_ENABLED", "true").lower() not in {"true", "false"}:
+            raise ValueError("OMNIASSISTANT_SUBAGENTS_ENABLED must be true or false.")
         builtin_registry(settings.hooks)
         # Validate all execution fields even when the caller only asks to describe settings.
         from omniassistant.configuration import ConfigService
 
         ConfigService.for_host(settings)
         return settings
+
+
+def load_task_limits(raw):
+    try:
+        if len(raw.encode()) > 4096:
+            raise ValueError()
+        options = json.loads(raw)
+        if not isinstance(options, dict):
+            raise ValueError()
+        return TaskLimits(**options)
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("Invalid OMNIASSISTANT_TASK_LIMITS configuration.") from None
