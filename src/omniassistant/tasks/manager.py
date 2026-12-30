@@ -80,9 +80,18 @@ class TaskManager:
         if result.status != "completed":
             return None
         try:
-            if len(result.final_text.encode()) > limit:
+            text = result.final_text
+            if len(text.encode()) > limit:
                 raise ValueError()
-            report = json.loads(result.final_text)
+            report = None
+            for candidate in self._report_candidates(text):
+                try:
+                    report = json.loads(candidate)
+                    break
+                except (ValueError, RecursionError):
+                    continue
+            if report is None:
+                raise ValueError()
             Draft202012Validator(REPORT_SCHEMA).validate(report)
             for item in report["findings"]:
                 path = PurePosixPath(item["path"])
@@ -91,6 +100,19 @@ class TaskManager:
             return report
         except (ValueError, ValidationError, RecursionError):
             return None
+
+    @staticmethod
+    def _report_candidates(text):
+        # Models often wrap the JSON report in a markdown code fence.
+        yield text
+        for marker in ("```json", "```"):
+            if marker in text:
+                start = text.index(marker) + len(marker)
+                end = text.find("```", start)
+                if end != -1:
+                    yield text[start:end]
+        if "{" in text and text.rfind("}") > text.index("{"):
+            yield text[text.index("{") : text.rfind("}") + 1]
 
     async def delegate(self, arguments, context):
         if self.consumed:

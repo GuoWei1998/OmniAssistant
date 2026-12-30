@@ -263,6 +263,15 @@ def test_invalid_child_report_is_an_explicit_tool_error(tmp_path, text):
     assert tool["content"]["report"] is None
 
 
+def test_fenced_child_report_is_accepted(tmp_path):
+    fenced = "```json\n" + report() + "\n```"
+    provider = FakeProvider(model(delegate()), model(text=fenced), model(text="parent answer"))
+    result = run(build(provider), Session(tmp_path))
+    assert result.status == "completed"
+    tool = json.loads(provider.requests[-1].messages[-1].content)
+    assert tool["status"] == "ok" and tool["content"]["report"] == json.loads(report())
+
+
 def test_child_step_limit_is_reported_without_more_model_work(tmp_path):
     provider = FakeProvider(
         model(delegate()),
